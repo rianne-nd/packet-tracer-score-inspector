@@ -24,6 +24,7 @@ import argparse
 import binascii
 import difflib
 import html
+import json
 import os
 import re
 import shutil
@@ -35,7 +36,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "PKA Score Inspector"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 WIDTH = 78
 
 HERE = Path(__file__).resolve().parent
@@ -1555,6 +1556,7 @@ def collect_login_info(lines):
         "vty_login_local": False,
         "enable_plain": "",
         "enable_hash": False,
+        "enable_hash_val": "",
         "users": [],
     }
     block = None
@@ -1567,6 +1569,9 @@ def collect_login_info(lines):
         indented = raw[:1].isspace()
         if low.startswith("enable secret"):
             info["enable_hash"] = True
+            m = re.search(r"\$1\$\S+", stripped)
+            if m:
+                info["enable_hash_val"] = m.group(0)
         elif low.startswith("enable password"):
             info["enable_plain"] = stripped[len("enable password"):].strip()
         elif low.startswith("username ") and "password" in low.split():
@@ -1678,26 +1683,51 @@ def collect_instructions_text(root: ET.Element) -> str:
     return text.strip()
 
 
-def _login_block(info: dict, locked: bool) -> list:
+def _load_known_passwords() -> dict:
+    """Verified hash -> plaintext pairs from known_passwords.json."""
+    try:
+        return json.loads(
+            (HERE / "known_passwords.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return {}
+
+
+def _login_oneline(info: dict, known: dict) -> str:
+    """One readable LOGIN line for a device, from its start config."""
+    bits = []
+    if info["console_pw"]:
+        bits.append(f"Password: {info['console_pw']}")
+    else:
+        bits.append("no console password (press Enter if asked)")
+    if info["enable_plain"]:
+        bits.append(f"enable, Password: {info['enable_plain']}")
+    elif info["enable_hash_val"] and known.get(info["enable_hash_val"]):
+        bits.append(f"enable, Password: {known[info['enable_hash_val']]}")
+    elif info["enable_hash_val"]:
+        bits.append("enable, Password: (hash not in known_passwords.json -")
+        bits.append("see the instructions appendix)")
+    else:
+        bits.append("enable (no enable password at start)")
+    return "LOGIN: " + " -> ".join(bits)
+
+
+def _login_block(info: dict, locked: bool, known: dict, console_entry) -> list:
     """How to open and log in to one device, from its start config."""
     out = []
     if locked:
-        out.append("      ACCESS: CLI tab is LOCKED - do not open it. Use the console:")
-        out.append("      cable Console (device) to RS232 (a PC), then on the PC:")
-        out.append("      Desktop > Terminal > OK (9600 8 N 1).")
+        out.append("      ACCESS: CLI is LOCKED - use the console or SSH:")
+        if console_entry:
+            out.append(f"        - Console: cable already attached ({console_entry})")
+            out.append("          -> open that PC > Desktop > Terminal > OK (9600 8 N 1).")
+        else:
+            out.append("        - Console: connect Console (device) to RS232 (a PC),")
+            out.append("          then PC > Desktop > Terminal > OK (9600 8 N 1).")
+        out.append("        - SSH: once this device's SSH settings are configured")
+        out.append("          and routes to it work.")
     else:
-        out.append("      ACCESS: click the device > CLI tab (open in this activity).")
-    if info["console_pw"]:
-        out.append(f"      LOGIN: Password: {info['console_pw']}")
-    else:
-        out.append("      LOGIN: no console password at start (press Enter if asked).")
-    if info["enable_plain"]:
-        out.append(f"      Then: enable  ->  Password: {info['enable_plain']}")
-    elif info["enable_hash"]:
-        out.append("      Then: enable (enable secret is a hash; use the password")
-        out.append("      your teacher gave - a hash cannot be typed or reversed)")
-    else:
-        out.append("      Then: enable (no enable password at start - you land on #)")
+        out.append("      ACCESS: configure with the CLI tab (open in this activity).")
+    out.append("      " + _login_oneline(info, known))
     if info["vty_login_local"] and info["users"]:
         out.append(f"      SSH login after config: {', '.join(info['users'])}")
     elif info["vty_pw"]:
@@ -1712,6 +1742,7 @@ def build_guide_report(loaded: Loaded) -> str:
     }
     services = collect_services(loaded.root)
     console = collect_console_cables(loaded.root)
+    known = _load_known_passwords()
     instructions = collect_instructions_text(loaded.root)
     snapshots = loaded.snapshots
     start = snapshots[loaded.start_idx] if snapshots else {}
@@ -1752,22 +1783,14 @@ def build_guide_report(loaded: Loaded) -> str:
         info = collect_login_info(dev.lines if dev else [])
         kind = "switch" if _looks_like_switch(model) else "router"
         add(f"  {name}  ({model}, {kind})")
-        L.extend(_login_block(info, False))
-        if name in console:
-            for entry in console[name]:
-                add(f"      CONSOLE CABLE: already attached ({entry}) - the")
-                add("      PC side (Desktop > Terminal) reaches this CLI too.")
+        L.extend(_login_block(info, False, known, (console.get(name) or [None])[0]))
         add("")
     for name in locked_cli:
         model, _commands = per_device[name]
         dev = start.get(name)
         info = collect_login_info(dev.lines if dev else [])
         add(f"  {name}  ({model})")
-        L.extend(_login_block(info, True))
-        if name in console:
-            for entry in console[name]:
-                add(f"      CONSOLE CABLE: already attached ({entry}) - no")
-                add("      new cable needed: open the PC side (Desktop > Terminal)")
+        L.extend(_login_block(info, True, known, (console.get(name) or [None])[0]))
         add("")
     add("")
 
@@ -1784,6 +1807,10 @@ def build_guide_report(loaded: Loaded) -> str:
         add("")
         add("Choose Static on each device. If a value looks odd, the list in")
         add("scoring/scoring_key.txt is what Packet Tracer actually grades.")
+        add("")
+        add("Routers and switches have no Desktop tab, and this activity locks")
+        add("the Config tab on every device - their IP settings are the CLI")
+        add("commands in STEP 4 (CLI-locked routers: type them in the console).")
     else:
         add("  (no PC/server entries found in the file)")
     add("")
@@ -1818,15 +1845,21 @@ def build_guide_report(loaded: Loaded) -> str:
         add("  (no config differences - every device already matches the answer)")
     for name in open_cli:
         model, commands = per_device[name]
+        dev = start.get(name)
+        info = collect_login_info(dev.lines if dev else [])
         add("-" * 74)
-        add(f"  {name}  ({model}) - open CLI")
+        add(f"  {name}  ({model}) - configure with the CLI tab")
+        add(f"  {_login_oneline(info, known)}")
         add("-" * 74)
         add(commands.rstrip())
         add("")
     for name in locked_cli:
         model, commands = per_device[name]
+        dev = start.get(name)
+        info = collect_login_info(dev.lines if dev else [])
         add("-" * 74)
-        add(f"  {name}  ({model}) - CLI LOCKED: use the console from STEP 1")
+        add(f"  {name}  ({model}) - CLI LOCKED: enter via console (STEP 1)")
+        add(f"  {_login_oneline(info, known)}")
         add("-" * 74)
         add(commands.rstrip())
         add("")

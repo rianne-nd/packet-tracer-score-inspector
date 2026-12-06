@@ -173,6 +173,12 @@ no internet:
 - **APPENDIX** the activity's own instruction pages, extracted from
   the file.
 
+Passwords: the LOGIN lines come from the starting configs, and
+`enable secret` hashes are looked up in `known_passwords.json` -
+each entry there was verified against the activity's own hash, so
+the guide can print the real password in plain text. Add your own
+`hash: password` pairs to that file for other activities.
+
 This file is rebuilt from scratch on every run, so it stays correct
 even if the activity changes.
 
