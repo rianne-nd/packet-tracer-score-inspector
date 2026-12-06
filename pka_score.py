@@ -1548,6 +1548,12 @@ def _looks_like_switch(model: str) -> bool:
     return m.startswith(("2950", "2960", "3560", "3650")) or "switch" in m
 
 
+def _is_desktop_device(model: str) -> bool:
+    """True for devices that have a Desktop tab (PCs, servers, laptops)."""
+    m = (model or "").strip().lower()
+    return m.startswith(("pc-", "server-", "laptop-", "tablet-"))
+
+
 def collect_login_info(lines):
     """Console / vty / enable login facts from one running-config."""
     info = {
@@ -1795,24 +1801,24 @@ def build_guide_report(loaded: Loaded) -> str:
     add("")
 
     add("=" * 74)
-    add("STEP 2  END DEVICES (no CLI - use the GUI)")
+    add("STEP 2  IP CONFIGURATION (Desktop tab - PCs and servers only)")
     add("=" * 74)
     add("")
-    if endpoints:
-        for name, e in endpoints.items():
+    desktop = {
+        name: e for name, e in endpoints.items()
+        if _is_desktop_device(e["model"])
+    }
+    if desktop:
+        for name, e in sorted(desktop.items()):
             add(f"  {name} ({e['model']}) - Desktop > IP Configuration:")
             for p in e["ports"]:
                 add(f"    {p['name']}:  IP {p['ip']}   mask {p['mask']}   "
                     f"gateway {p['gw']}")
         add("")
-        add("Choose Static on each device. If a value looks odd, the list in")
-        add("scoring/scoring_key.txt is what Packet Tracer actually grades.")
-        add("")
-        add("Routers and switches have no Desktop tab, and this activity locks")
-        add("the Config tab on every device - their IP settings are the CLI")
-        add("commands in STEP 4 (CLI-locked routers: type them in the console).")
+        add("Choose Static on each device. Switches and routers are done in")
+        add("STEP 4 with the CLI / console blocks.")
     else:
-        add("  (no PC/server entries found in the file)")
+        add("  (no Desktop-configurable devices found in the file)")
     add("")
 
     add("=" * 74)
