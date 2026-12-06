@@ -162,7 +162,8 @@ no internet:
 - **STEP 1** how to reach each device: which CLIs are open, and for
   locked ones, how to connect a console cable and which passwords to
   type (read from the starting configs; hashed enable secrets are
-  marked as such).
+  marked as such). Console cables that are already attached are named,
+  so you can use the PC side directly.
 - **STEP 2** every PC/server IP, mask, and gateway for the IP
   Configuration window.
 - **STEP 3** the DNS/NTP/TFTP services the answer network expects.

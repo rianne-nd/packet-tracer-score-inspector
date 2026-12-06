@@ -35,7 +35,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "PKA Score Inspector"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 WIDTH = 78
 
 HERE = Path(__file__).resolve().parent
@@ -1624,6 +1624,44 @@ def collect_services(root: ET.Element):
     return out
 
 
+def collect_console_cables(root: ET.Element):
+    """Rollover (console) cables: {device: ["Console -> PC6 (RS 232)", ...]}."""
+    snaps = list(root.iter("PACKETTRACER5"))
+    if not snaps:
+        return {}
+    last = snaps[-1]
+    blobs = []
+    for dev in last.iter("DEVICE"):
+        eng = dev.find("ENGINE")
+        if eng is None:
+            continue
+        name = (eng.findtext("NAME") or "").strip()
+        blobs.append((name, ET.tostring(dev, encoding="unicode")))
+    out = {}
+    for cable in last.findall(".//CABLE"):
+        if (cable.findtext("TYPE") or "").strip().lower() != "erollover":
+            continue
+        ports = cable.findall("PORT")
+        ends = []
+        for i, tag in ((0, "FROM"), (1, "TO")):
+            ref = (cable.findtext(tag) or "").replace("save-ref-id:", "").strip()
+            pname = (ports[i].text or "?").strip() if len(ports) > i else "?"
+            hit = "?"
+            for name, blob in blobs:
+                if ref and ref in blob:
+                    hit = name
+                    break
+            ends.append((hit, pname))
+        if len(ends) == 2:
+            for i in (0, 1):
+                dev, port = ends[i]
+                peer_dev, peer_port = ends[1 - i]
+                out.setdefault(dev, []).append(
+                    f"{port} -> {peer_dev} ({peer_port})"
+                )
+    return out
+
+
 def collect_instructions_text(root: ET.Element) -> str:
     """Plain text of the activity's instruction pages (HTML stripped)."""
     node = root.find(".//INSTRUCTIONS")
@@ -1673,6 +1711,7 @@ def build_guide_report(loaded: Loaded) -> str:
         name for name, tabs in locked_tabs.items() if "Device Use CLI Tab" in tabs
     }
     services = collect_services(loaded.root)
+    console = collect_console_cables(loaded.root)
     instructions = collect_instructions_text(loaded.root)
     snapshots = loaded.snapshots
     start = snapshots[loaded.start_idx] if snapshots else {}
@@ -1714,6 +1753,10 @@ def build_guide_report(loaded: Loaded) -> str:
         kind = "switch" if _looks_like_switch(model) else "router"
         add(f"  {name}  ({model}, {kind})")
         L.extend(_login_block(info, False))
+        if name in console:
+            for entry in console[name]:
+                add(f"      CONSOLE CABLE: already attached ({entry}) - the")
+                add("      PC side (Desktop > Terminal) reaches this CLI too.")
         add("")
     for name in locked_cli:
         model, _commands = per_device[name]
@@ -1721,6 +1764,10 @@ def build_guide_report(loaded: Loaded) -> str:
         info = collect_login_info(dev.lines if dev else [])
         add(f"  {name}  ({model})")
         L.extend(_login_block(info, True))
+        if name in console:
+            for entry in console[name]:
+                add(f"      CONSOLE CABLE: already attached ({entry}) - no")
+                add("      new cable needed: open the PC side (Desktop > Terminal)")
         add("")
     add("")
 
@@ -1868,6 +1915,18 @@ def build_locks_report(loaded: Loaded) -> str:
             if flags["passwd"]:
                 desc += "  (lock password set)"
             lines.append(f"  {name:<28} {desc}")
+        lines.append("")
+    console = collect_console_cables(loaded.root)
+    if console:
+        lines.append("CONSOLE CABLES ALREADY IN THE TOPOLOGY")
+        lines.append("-------------------------------------")
+        lines.append("A device with a console cable is reached from the PC side:")
+        lines.append("open that PC > Desktop > Terminal (9600 8 N 1) - this is the")
+        lines.append("handy path when the device's own CLI tab is locked.")
+        lines.append("")
+        for name in sorted(console):
+            for entry in console[name]:
+                lines.append(f"  {name:<28} {entry}")
         lines.append("")
     lines.append("STORED COMMAND LOG (inside this .pka)")
     lines.append("-------------------------------------")
