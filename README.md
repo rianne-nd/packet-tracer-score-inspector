@@ -50,6 +50,9 @@ Everything is generated locally by deterministic Python. **No AI or LLM is used 
    4  Locks & command log
       Which devices are locked, and the CLI log saved in the file.
 
+   5  Step-by-step guide
+      How to reach each device, the IPs, and the commands.
+
    Q  Quit
 
   Choice [3]:
@@ -85,6 +88,7 @@ All output goes into one folder next to the activity, so nothing is scattered ar
 ├── README.txt                      what the report contains
 ├── changes.txt                     answer-vs-start config diff
 ├── locks_and_log.txt               per-device tab locks + the stored command log
+├── GUIDE.txt                       step-by-step guide (access, IPs, commands)
 ├── scoring/
 │   ├── scoring_all.txt             every graded check (can be large)
 │   └── scoring_key.txt             the checks that matter most
@@ -149,6 +153,30 @@ the activity stores:
 
 ---
 
+## The step-by-step guide
+
+Choose **5** (or `--mode guide`) and the tool writes **GUIDE.txt**, a
+complete walkthrough generated from the activity file alone - no AI,
+no internet:
+
+- **STEP 1** how to reach each device: which CLIs are open, and for
+  locked ones, how to connect a console cable and which passwords to
+  type (read from the starting configs; hashed enable secrets are
+  marked as such).
+- **STEP 2** every PC/server IP, mask, and gateway for the IP
+  Configuration window.
+- **STEP 3** the DNS/NTP/TFTP services the answer network expects.
+- **STEP 4** the paste-ready command blocks, open-CLI devices first,
+  locked ones after.
+- **STEP 5** save commands, the graded Simple PDUs, and Check Results.
+- **APPENDIX** the activity's own instruction pages, extracted from
+  the file.
+
+This file is rebuilt from scratch on every run, so it stays correct
+even if the activity changes.
+
+---
+
 ## Command-line use
 
 ```bat
@@ -156,6 +184,7 @@ python pka_score.py activity.pka
 python pka_score.py activity.pka --mode score
 python pka_score.py activity.pka --mode commands --no-pause
 python pka_score.py activity.pka --mode locks --no-pause
+python pka_score.py activity.pka --mode guide --no-pause
 python pka_score.py activity.pka --mode all --outdir C:\reports
 ```
 

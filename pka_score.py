@@ -13,7 +13,7 @@ Usage:
     it loads the activity, shows a summary, and asks what you want to see.
 
 Options:
-    --mode {score,commands,all,locks}  skip the interactive menu
+    --mode {score,commands,all,locks,guide}  skip the interactive menu
     --outdir DIR                  where to create <name>_report
     --no-pause                    never wait for Enter (scripting)
     --quiet                       write files without console output
@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import binascii
 import difflib
+import html
 import os
 import re
 import shutil
@@ -34,7 +35,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "PKA Score Inspector"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 WIDTH = 78
 
 HERE = Path(__file__).resolve().parent
@@ -1327,6 +1328,10 @@ def build_report_readme(
         file_lines += [
             "locks_and_log.txt                    per-device tab locks + the stored command log",
         ]
+    if mode in ("guide", "all"):
+        file_lines += [
+            "GUIDE.txt                            step-by-step guide: access, IPs, commands, checks",
+        ]
     file_lines += ["README.txt                           this file", ""]
 
     lines = [
@@ -1465,6 +1470,12 @@ def ask_mode(default: str = "3") -> str:
         f"in the file.{C.RESET}"
     )
     print()
+    print(f"   {C.BOLD}5{C.RESET}  Step-by-step guide")
+    print(
+        f"      {C.DIM}A complete how-to (access, IPs, commands) generated "
+        f"from the file.{C.RESET}"
+    )
+    print()
     print(f"   {C.BOLD}Q{C.RESET}  Quit")
     while True:
         try:
@@ -1481,9 +1492,11 @@ def ask_mode(default: str = "3") -> str:
             return "all"
         if choice in ("4", "locks", "lock", "l"):
             return "locks"
+        if choice in ("5", "guide", "g", "steps"):
+            return "guide"
         if choice in ("q", "quit", "exit"):
             return "quit"
-        print(f"  {C.YELLOW}Please type 1, 2, 3, 4 or Q.{C.RESET}")
+        print(f"  {C.YELLOW}Please type 1, 2, 3, 4, 5 or Q.{C.RESET}")
 
 
 class Loaded:
@@ -1524,6 +1537,287 @@ def load_activity(pka: Path) -> Loaded:
     root = parse_xml(text)
     version = (root.findtext("VERSION") or "").strip() or "unknown"
     return Loaded(pka, root, version)
+
+
+# --------------------------------------------------------------------------
+# Step-by-step activity guide (deterministic: no AI, no internet)
+# --------------------------------------------------------------------------
+def _looks_like_switch(model: str) -> bool:
+    m = (model or "").strip().lower()
+    return m.startswith(("2950", "2960", "3560", "3650")) or "switch" in m
+
+
+def collect_login_info(lines):
+    """Console / vty / enable login facts from one running-config."""
+    info = {
+        "console_pw": "",
+        "vty_pw": "",
+        "vty_login_local": False,
+        "enable_plain": "",
+        "enable_hash": False,
+        "users": [],
+    }
+    block = None
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped == "!":
+            block = None
+            continue
+        low = stripped.lower()
+        indented = raw[:1].isspace()
+        if low.startswith("enable secret"):
+            info["enable_hash"] = True
+        elif low.startswith("enable password"):
+            info["enable_plain"] = stripped[len("enable password"):].strip()
+        elif low.startswith("username ") and "password" in low.split():
+            parts = stripped.split()
+            i = parts.index("password")
+            rest = parts[i + 1:]
+            if len(rest) >= 2 and rest[0] == "0":
+                info["users"].append(f"{parts[1]} / {rest[1]}")
+            elif rest and rest[0] not in ("0", "7"):
+                info["users"].append(f"{parts[1]} / {rest[0]}")
+        if not indented:
+            block = low if low.startswith("line ") else None
+            continue
+        if block and block.startswith("line con"):
+            if low.startswith("password "):
+                info["console_pw"] = stripped[len("password "):].strip()
+        elif block and block.startswith("line vty"):
+            if low.startswith("password "):
+                info["vty_pw"] = stripped[len("password "):].strip()
+            elif low == "login local":
+                info["vty_login_local"] = True
+    return info
+
+
+def collect_services(root: ET.Element):
+    """DNS / NTP facts for server devices, from the answer snapshot."""
+    snaps = list(root.iter("PACKETTRACER5"))
+    out = {}
+    if not snaps:
+        return out
+    for dev in snaps[-1].iter("DEVICE"):
+        eng = dev.find("ENGINE")
+        if eng is None:
+            continue
+        name = (eng.findtext("NAME") or "").strip()
+        ds = eng.find(".//DNS_SERVER")
+        ntp = eng.find(".//NTP_SERVER")
+        if ds is None and ntp is None:
+            continue
+        records = []
+        if ds is not None:
+            db = ds.find("NAMESERVER-DATABASE")
+            if db is not None:
+                for rec in db.findall("RESOURCE-RECORD"):
+                    records.append({
+                        "type": (rec.findtext("TYPE") or "").strip(),
+                        "name": (rec.findtext("NAME") or "").strip(),
+                        "ip": (rec.findtext("IPADDRESS") or "").strip(),
+                    })
+        out[name] = {
+            "dns_on": (ds.findtext("ENABLED") or "").strip() if ds is not None else "",
+            "records": records,
+            "ntp_on": (ntp.findtext("ENABLED") or "").strip() if ntp is not None else "",
+        }
+    return out
+
+
+def collect_instructions_text(root: ET.Element) -> str:
+    """Plain text of the activity's instruction pages (HTML stripped)."""
+    node = root.find(".//INSTRUCTIONS")
+    if node is None:
+        return ""
+    raw = "".join(node.itertext())
+    raw = re.sub(r"(?is)<(style|script).*?</\1>", " ", raw)
+    raw = re.sub(r"(?s)<!--.*?-->", " ", raw)
+    text = re.sub(r"(?s)<[^>]*>", " ", raw)
+    text = html.unescape(text)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r" ?\n ?", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _login_block(info: dict, locked: bool) -> list:
+    """How to open and log in to one device, from its start config."""
+    out = []
+    if locked:
+        out.append("      ACCESS: CLI tab is LOCKED - do not open it. Use the console:")
+        out.append("      cable Console (device) to RS232 (a PC), then on the PC:")
+        out.append("      Desktop > Terminal > OK (9600 8 N 1).")
+    else:
+        out.append("      ACCESS: click the device > CLI tab (open in this activity).")
+    if info["console_pw"]:
+        out.append(f"      LOGIN: Password: {info['console_pw']}")
+    else:
+        out.append("      LOGIN: no console password at start (press Enter if asked).")
+    if info["enable_plain"]:
+        out.append(f"      Then: enable  ->  Password: {info['enable_plain']}")
+    elif info["enable_hash"]:
+        out.append("      Then: enable (enable secret is a hash; use the password")
+        out.append("      your teacher gave - a hash cannot be typed or reversed)")
+    else:
+        out.append("      Then: enable (no enable password at start - you land on #)")
+    if info["vty_login_local"] and info["users"]:
+        out.append(f"      SSH login after config: {', '.join(info['users'])}")
+    elif info["vty_pw"]:
+        out.append(f"      vty password at start: {info['vty_pw']}")
+    return out
+
+
+def build_guide_report(loaded: Loaded) -> str:
+    locked_tabs, engines, lock_info = collect_locks(loaded.root)
+    cli_locked = {
+        name for name, tabs in locked_tabs.items() if "Device Use CLI Tab" in tabs
+    }
+    services = collect_services(loaded.root)
+    instructions = collect_instructions_text(loaded.root)
+    snapshots = loaded.snapshots
+    start = snapshots[loaded.start_idx] if snapshots else {}
+    per_device = loaded.per_device
+    endpoints = loaded.endpoints
+    pdus = loaded.pdus
+    analysis = loaded.analysis
+
+    L = []
+    add = L.append
+    add("=" * 74)
+    add(" STEP-BY-STEP ACTIVITY GUIDE - " + loaded.pka.name)
+    add("=" * 74)
+    add("Generated by PKA Score Inspector v" + APP_VERSION
+        + " - no AI, no internet, no guessing.")
+    add("Every value comes from the activity file itself: the answer config,")
+    add("the lock tree, the endpoint settings, the server services.")
+    add("")
+    add(f"Graded total: {analysis.total:,} points across "
+        f"{len(analysis.checks):,} checks.")
+    if lock_info["enabled"] is False:
+        add("NOTE: this copy has the locking tree DISABLED (enabled=\"no\"):")
+        add("the locks below were authored but may not be active here.")
+    add("")
+
+    add("=" * 74)
+    add("STEP 1  HOW TO REACH EACH DEVICE (from the activity's locks)")
+    add("=" * 74)
+    add("")
+    add("Grading only checks the final state, but respect the locks:")
+    add("locked CLI means the instructor wants console/SSH access instead.")
+    add("")
+    open_cli = sorted(name for name in per_device if name not in cli_locked)
+    locked_cli = sorted(name for name in per_device if name in cli_locked)
+    for name in open_cli:
+        model, _commands = per_device[name]
+        dev = start.get(name)
+        info = collect_login_info(dev.lines if dev else [])
+        kind = "switch" if _looks_like_switch(model) else "router"
+        add(f"  {name}  ({model}, {kind})")
+        L.extend(_login_block(info, False))
+        add("")
+    for name in locked_cli:
+        model, _commands = per_device[name]
+        dev = start.get(name)
+        info = collect_login_info(dev.lines if dev else [])
+        add(f"  {name}  ({model})")
+        L.extend(_login_block(info, True))
+        add("")
+    add("")
+
+    add("=" * 74)
+    add("STEP 2  END DEVICES (no CLI - use the GUI)")
+    add("=" * 74)
+    add("")
+    if endpoints:
+        for name, e in endpoints.items():
+            add(f"  {name} ({e['model']}) - Desktop > IP Configuration:")
+            for p in e["ports"]:
+                add(f"    {p['name']}:  IP {p['ip']}   mask {p['mask']}   "
+                    f"gateway {p['gw']}")
+        add("")
+        add("Choose Static on each device. If a value looks odd, the list in")
+        add("scoring/scoring_key.txt is what Packet Tracer actually grades.")
+    else:
+        add("  (no PC/server entries found in the file)")
+    add("")
+
+    add("=" * 74)
+    add("STEP 3  SERVER SERVICES (Services tab - the answer network's state)")
+    add("=" * 74)
+    add("")
+    wrote_services = False
+    for name, s in sorted(services.items()):
+        if s["records"] or s["dns_on"] == "1" or s["ntp_on"] == "1":
+            wrote_services = True
+            state = "ON" if s["dns_on"] == "1" else "off"
+            add(f"  {name}: DNS service {state}")
+            for rec in s["records"]:
+                add(f"    Record {rec['type']:<6} {rec['name']:<24} -> {rec['ip']}")
+            if s["ntp_on"] == "1":
+                add("    NTP service: ON (verify it in Services > NTP)")
+    if not wrote_services:
+        add("  (no DNS/NTP services enabled on any server in the answer network)")
+    add("")
+
+    add("=" * 74)
+    add("STEP 4  CONFIGURE THE CLI DEVICES (one block at a time)")
+    add("=" * 74)
+    add("")
+    add("The order inside each group does not change the score. Paste one")
+    add("block, wait for the prompt, then the next. If a paste drops")
+    add("characters, enter that line again - the commands are idempotent.")
+    add("")
+    if not per_device:
+        add("  (no config differences - every device already matches the answer)")
+    for name in open_cli:
+        model, commands = per_device[name]
+        add("-" * 74)
+        add(f"  {name}  ({model}) - open CLI")
+        add("-" * 74)
+        add(commands.rstrip())
+        add("")
+    for name in locked_cli:
+        model, commands = per_device[name]
+        add("-" * 74)
+        add(f"  {name}  ({model}) - CLI LOCKED: use the console from STEP 1")
+        add("-" * 74)
+        add(commands.rstrip())
+        add("")
+    add("")
+
+    add("=" * 74)
+    add("STEP 5  FINISH: SAVE, TEST, CHECK")
+    add("=" * 74)
+    add("")
+    add("  1. On every CLI device: copy running-config startup-config")
+    add("  2. Place the graded Simple PDUs now (the network must work first):")
+    if pdus:
+        for p in pdus:
+            add(f"       {p['src']} -> {p['dst']} ({p['dstip']})  "
+                f"[{p['points']} pts]")
+    else:
+        add("       (no graded PDUs in this activity)")
+    add("  3. Open the activity window and run Check Results for the score.")
+    add("  4. Save the .pka once, at the end (File > Save).")
+    add("")
+    add("  Fresh practice run: work on a File > Save As copy so the original")
+    add("  file keeps its own history.")
+    add("")
+
+    if instructions:
+        add("=" * 74)
+        add("APPENDIX  THE ACTIVITY'S OWN INSTRUCTIONS (extracted from the file)")
+        add("=" * 74)
+        add("")
+        text = instructions
+        if len(text) > 16000:
+            text = text[:16000] + (
+                "\n... (truncated - the full text is on the"
+                " instruction pages inside Packet Tracer)"
+            )
+        add(text)
+        add("")
+    return "\n".join(L) + "\n"
 
 
 def build_locks_report(loaded: Loaded) -> str:
@@ -1747,12 +2041,20 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
         write_file(locks_path, build_locks_report(loaded))
         written.append(Path("locks_and_log.txt"))
 
+    if mode in ("guide", "all"):
+        guide_path = report_dir / "GUIDE.txt"
+        write_file(guide_path, build_guide_report(loaded))
+        written.append(Path("GUIDE.txt"))
+
     has_scoring = (report_dir / "scoring").is_dir()
     has_commands = (report_dir / "commands").is_dir()
     has_locks = (report_dir / "locks_and_log.txt").is_dir()
+    has_guide = (report_dir / "GUIDE.txt").is_dir()
     effective_mode = (
         "all"
         if has_scoring and has_commands
+        else "guide"
+        if has_guide and not has_scoring and not has_commands
         else "locks"
         if has_locks and not has_scoring and not has_commands
         else "score"
@@ -1812,7 +2114,7 @@ def main(argv=None) -> int:
     parser.add_argument("pka", nargs="?", help="path to a .pka or .pkt file")
     parser.add_argument(
         "--mode",
-        choices=("score", "commands", "all", "locks"),
+        choices=("score", "commands", "all", "locks", "guide"),
         help="skip the interactive menu",
     )
     parser.add_argument(
