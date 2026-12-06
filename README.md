@@ -11,6 +11,8 @@ Drag a Cisco Packet Tracer activity (`.pka` / `.pkt`) onto the launcher and get:
 - PC / server IP, mask, and gateway settings
 - the Simple PDU connectivity tests that award points
 - a diff of what the answer config adds or removes
+- which devices the activity locks (CLI / Config / Services tabs)
+- the CLI command log stored inside the activity file
 
 Everything is generated locally by deterministic Python. **No AI or LLM is used at runtime**, nothing is uploaded, and the activity file is never modified.
 
@@ -44,6 +46,9 @@ Everything is generated locally by deterministic Python. **No AI or LLM is used 
 
    3  Everything  (recommended)
       Scoring criteria first, then the config commands.
+
+   4  Locks & command log
+      Which devices are locked, and the CLI log saved in the file.
 
    Q  Quit
 
@@ -79,6 +84,7 @@ All output goes into one folder next to the activity, so nothing is scattered ar
 <activity>_report/
 ├── README.txt                      what the report contains
 ├── changes.txt                     answer-vs-start config diff
+├── locks_and_log.txt               per-device tab locks + the stored command log
 ├── scoring/
 │   ├── scoring_all.txt             every graded check (can be large)
 │   └── scoring_key.txt             the checks that matter most
@@ -118,12 +124,38 @@ There is no model, API key, prompt, or network call anywhere in the tool.
 
 ---
 
+## Locks and the command log
+
+Choose **4** (or `--mode locks`) and the tool also reads two more things
+the activity stores:
+
+- **The activity's locking tree.** The instructor's Activity Wizard writes
+  a tree of every item that can be locked. A `Use ... Tab` entry set to
+  locked means Packet Tracer refuses that tab on that device - that is the
+  "device is locked" popup. The report lists every device and its locked
+  tabs, so you know whether a device must be configured through the CLI,
+  SSH, or a console connection before you start typing.
+- **The stored command log.** Packet Tracer keeps every CLI command typed
+  in the session (date, device, prompt, exact text) in a `COMMAND_LOGS`
+  section, and that section is written into the saved .pka. The report
+  counts the entries and groups them by device and time. Cisco's help
+  says the command log is session-only, but files saved by Packet
+  Tracer 9 demonstrably carry it, so treat it as part of the file you
+  hand in.
+
+  If the copy of the activity has the locking tree disabled (a pristine,
+  untaken file), the report says so - those locks were authored but are
+  not active.
+
+---
+
 ## Command-line use
 
 ```bat
 python pka_score.py activity.pka
 python pka_score.py activity.pka --mode score
 python pka_score.py activity.pka --mode commands --no-pause
+python pka_score.py activity.pka --mode locks --no-pause
 python pka_score.py activity.pka --mode all --outdir C:\reports
 ```
 

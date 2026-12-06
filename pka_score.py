@@ -13,7 +13,7 @@ Usage:
     it loads the activity, shows a summary, and asks what you want to see.
 
 Options:
-    --mode {score,commands,all}   skip the interactive menu
+    --mode {score,commands,all,locks}  skip the interactive menu
     --outdir DIR                  where to create <name>_report
     --no-pause                    never wait for Enter (scripting)
     --quiet                       write files without console output
@@ -21,6 +21,7 @@ Options:
 from __future__ import annotations
 
 import argparse
+import binascii
 import difflib
 import os
 import re
@@ -33,7 +34,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "PKA Score Inspector"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.1"
 WIDTH = 78
 
 HERE = Path(__file__).resolve().parent
@@ -454,6 +455,96 @@ def collect_pdus(root: ET.Element):
                 }
             )
     return pdus
+
+
+# --------------------------------------------------------------------------
+# Device locks + the stored CLI command log
+# --------------------------------------------------------------------------
+def collect_locks(root: ET.Element):
+    """Tab locks from the activity's locking tree + per-device lock flags.
+
+    Returns (per_device, engines, info); info carries the tree's enabled
+    flag and the activity-wide (non per-device) locks."""
+    per_device = {}
+    global_locks = []
+    enabled = None
+
+    for lt in root.iter("LOCKINGTREE"):
+        raw = (lt.attrib.get("enabled") or "").strip().lower()
+        if raw in ("yes", "no"):
+            enabled = raw == "yes"
+        def walk(node, path):
+            here = path + [(node.findtext("ID") or "").strip()]
+            kids = node.findall("NODE")
+            if not kids and node.attrib.get("on") == "yes":
+                if len(here) >= 5 and here[2] == "Existing Devices":
+                    per_device.setdefault(here[3], set()).add(here[4])
+                elif len(here) >= 3:
+                    global_locks.append(" > ".join(here[2:]))
+            for kid in kids:
+                walk(kid, here)
+
+        for node in lt.findall("NODE"):
+            walk(node, [])
+
+    engines = {}
+    for dev in root.iter("DEVICE"):
+        eng = dev.find("ENGINE")
+        if eng is None:
+            continue
+        name = (eng.findtext("NAME") or "").strip()
+        ls = eng.find(".//LOCK_SETTINGS")
+        flags = None
+        if ls is not None:
+            flags = {
+                "dlock": (ls.findtext("DLOCK") or "").strip(),
+                "lock": (ls.findtext("LOCK") or "").strip(),
+                "passwd": bool((ls.findtext("PASSWD") or "").strip()),
+            }
+        if name:
+            engines[name] = flags
+
+    return per_device, engines, {"enabled": enabled, "global": sorted(set(global_locks))}
+
+
+def collect_command_log(root: ET.Element):
+    """The COMMAND_LOGS section Packet Tracer saves inside the activity.
+
+    Every entry is one hex-encoded record: date, device, prompt, and the
+    exact text typed into a CLI tab, separated by NUL bytes."""
+    sections = list(root.iter("COMMAND_LOGS"))
+    if not sections:
+        return {
+            "count": 0, "devices": {}, "first": None, "last": None,
+            "unread": 0,
+        }
+    entries = [e for sec in sections for e in sec.findall("LOG_ENTRY")]
+    per_device = {}
+    times = []
+    unread = 0
+    for entry in entries:
+        try:
+            parts = binascii.unhexlify((entry.text or "").strip()).split(b"\x00")
+            parts = [p.decode("utf-8", "replace") for p in parts]
+        except ValueError:
+            unread += 1
+            continue
+        if len(parts) >= 2:
+            per_device[parts[1]] = per_device.get(parts[1], 0) + 1
+        if parts:
+            for fmt in ("%a %b %d %H:%M:%S %Y", "%a %b  %d %H:%M:%S %Y"):
+                try:
+                    times.append(datetime.strptime(parts[0], fmt))
+                    break
+                except ValueError:
+                    pass
+    return {
+        "count": len(entries),
+        "devices": per_device,
+        "first": min(times) if times else None,
+        "last": max(times) if times else None,
+        "unread": unread,
+    }
 
 
 def snapshot_match_score(snapshot, checks) -> int:
@@ -1232,6 +1323,10 @@ def build_report_readme(
             "commands/ENDPOINTS.txt               PC/server settings and graded connectivity tests",
             "changes.txt                          what the answer config adds/removes per device",
         ]
+    if mode in ("locks", "all"):
+        file_lines += [
+            "locks_and_log.txt                    per-device tab locks + the stored command log",
+        ]
     file_lines += ["README.txt                           this file", ""]
 
     lines = [
@@ -1363,6 +1458,13 @@ def ask_mode(default: str = "3") -> str:
         f"{C.RESET}"
     )
     print()
+    print()
+    print(f"   {C.BOLD}4{C.RESET}  Locks & command log")
+    print(
+        f"      {C.DIM}Which devices are locked, and the CLI log stored "
+        f"in the file.{C.RESET}"
+    )
+    print()
     print(f"   {C.BOLD}Q{C.RESET}  Quit")
     while True:
         try:
@@ -1377,9 +1479,11 @@ def ask_mode(default: str = "3") -> str:
             return "commands"
         if choice in ("3", "all", "a", "everything"):
             return "all"
+        if choice in ("4", "locks", "lock", "l"):
+            return "locks"
         if choice in ("q", "quit", "exit"):
             return "quit"
-        print(f"  {C.YELLOW}Please type 1, 2, 3 or Q.{C.RESET}")
+        print(f"  {C.YELLOW}Please type 1, 2, 3, 4 or Q.{C.RESET}")
 
 
 class Loaded:
@@ -1422,6 +1526,139 @@ def load_activity(pka: Path) -> Loaded:
     return Loaded(pka, root, version)
 
 
+def build_locks_report(loaded: Loaded) -> str:
+    locked_tabs, engines, lock_info = collect_locks(loaded.root)
+    log = collect_command_log(loaded.root)
+    cli_locked = sorted(
+        name for name, tabs in locked_tabs.items() if "Device Use CLI Tab" in tabs
+    )
+    lines = [
+        "DEVICE LOCKS AND COMMAND LOG - " + loaded.pka.name,
+        "Generated by PKA Score Inspector v" + APP_VERSION,
+        "",
+        "The activity's locking tree lists everything the instructor locked",
+        "for this activity. A 'Use ... Tab' lock means Packet Tracer refuses",
+        "that tab on that device (the 'device is locked' popup).",
+    ]
+    if lock_info["enabled"] is False:
+        lines.append(
+            "NOTE: this copy of the activity has the locking tree DISABLED "
+            "(enabled=\"no\"):"
+        )
+        lines.append("these locks were authored but are not active here.")
+    lines.append("")
+    if locked_tabs:
+        lines.append("LOCKS PER DEVICE (activity locking tree)")
+        lines.append("----------------------------------------")
+        for name in sorted(locked_tabs):
+            pretty = []
+            for tab in sorted(locked_tabs[name]):
+                text = tab.replace("Device Use ", "").replace("Device ", "")
+                text = text.replace(" Tab", " tab")
+                pretty.append(text)
+            lines.append(f"  {name:<28} {', '.join(pretty)}")
+        lines.append("")
+    if lock_info["global"]:
+        lines.append("ACTIVITY-WIDE LOCKS (apply to the whole workspace)")
+        lines.append("--------------------------------------------------")
+        for item in lock_info["global"]:
+            lines.append(f"  {item}")
+        lines.append("")
+    locked_flags = {name: flags for name, flags in engines.items() if flags}
+    if locked_flags:
+        lines.append("DEVICE LOCK FLAGS (LOCK_SETTINGS in the network section)")
+        lines.append("--------------------------------------------------------")
+        for name in sorted(locked_flags):
+            flags = locked_flags[name]
+            desc = f"DLOCK={flags['dlock']}  LOCK={flags['lock']}"
+            if flags["passwd"]:
+                desc += "  (lock password set)"
+            lines.append(f"  {name:<28} {desc}")
+        lines.append("")
+    lines.append("STORED COMMAND LOG (inside this .pka)")
+    lines.append("-------------------------------------")
+    if log["count"]:
+        span = ""
+        if log["first"] and log["last"]:
+            span = (
+                f", {log['first']:%b %d %H:%M:%S} to "
+                f"{log['last']:%H:%M:%S}"
+            )
+        lines.append(f"  {log['count']} CLI entries saved{span}")
+        if log.get("unread"):
+            lines.append(f"  ({log['unread']} entries could not be decoded)")
+        for name, count in sorted(log["devices"].items(), key=lambda kv: -kv[1]):
+            marker = "  [CLI tab locked]" if name in cli_locked else ""
+            lines.append(f"    {name:<28} {count}{marker}")
+        locked_total = sum(
+            count for name, count in log["devices"].items() if name in cli_locked
+        )
+        if cli_locked and locked_total:
+            lines.append("")
+            lines.append(
+                f"  {locked_total} of {log['count']} entries were typed on devices"
+            )
+            lines.append("  whose CLI tab is locked in the locking tree.")
+        lines += [
+            "",
+            "Each entry records the date, device, prompt, and the exact text",
+            "typed into a CLI tab (the command only, never its output). The",
+            "log accumulates across saves and travels inside the saved .pka.",
+            "Passwords typed at a 'Password:' prompt are not logged.",
+            "Packet Tracer has a command-log viewer - this activity's tree",
+            "has a 'View Command Log' item and it is NOT locked here - so",
+            "treat the log as part of the file you hand in.",
+        ]
+    else:
+        lines.append("  No entries - this file has no stored command log.")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def print_locks(loaded: Loaded) -> None:
+    section("LOCKS AND COMMAND LOG")
+    locked_tabs, engines, lock_info = collect_locks(loaded.root)
+    cli_locked = sorted(
+        name for name, tabs in locked_tabs.items() if "Device Use CLI Tab" in tabs
+    )
+    if lock_info["enabled"] is False:
+        print('  Note: the locking tree is DISABLED (enabled="no") in this copy.')
+    if cli_locked:
+        print(f"  CLI tab locked on: {', '.join(cli_locked)}")
+    else:
+        print("  No device has its CLI tab locked.")
+    other = sorted(name for name in locked_tabs if name not in cli_locked)
+    if other:
+        print(f"  Other tab locks on {len(other)} device(s) (Config tab etc.).")
+    if lock_info["global"]:
+        print(f"  Activity-wide locks: {', '.join(lock_info['global'])}")
+    flagged = sorted(
+        name for name, flags in engines.items()
+        if flags and flags["dlock"] == "1"
+    )
+    if flagged:
+        print(f"  Device lock flag (DLOCK=1) on {len(flagged)} end device(s).")
+    log = collect_command_log(loaded.root)
+    if log["count"]:
+        span = ""
+        if log["first"] and log["last"]:
+            span = f" ({log['first']:%b %d %H:%M}-{log['last']:%H:%M})"
+        print(f"  Stored command log: {log['count']} CLI entries{span}:")
+        for name, count in sorted(log["devices"].items(), key=lambda kv: -kv[1]):
+            marker = "  [CLI tab locked]" if name in cli_locked else ""
+            print(f"    {name:<26} {count}{marker}")
+        locked_total = sum(
+            count for name, count in log["devices"].items() if name in cli_locked
+        )
+        if cli_locked and locked_total:
+            print(
+                f"  -> {locked_total} of {log['count']} entries were typed on "
+                "CLI-locked devices."
+            )
+    else:
+        print("  Stored command log: none in this file.")
+
+
 def print_file_card(loaded: Loaded) -> None:
     analysis = loaded.analysis
     size = human_size(loaded.pka.stat().st_size)
@@ -1445,6 +1682,25 @@ def print_file_card(loaded: Loaded) -> None:
         if loaded.unchanged:
             line += f", {len(loaded.unchanged)} already match"
         print(line)
+
+    locked_tabs, _engines, _lock_info = collect_locks(loaded.root)
+    cli_locked = sorted(
+        name for name, tabs in locked_tabs.items() if "Device Use CLI Tab" in tabs
+    )
+    if cli_locked:
+        print(
+            f"  {'CLI locked':<10} {C.BOLD}{len(cli_locked)}{C.RESET} device(s): "
+            + ", ".join(cli_locked)
+        )
+    log = collect_command_log(loaded.root)
+    if log["count"]:
+        span = ""
+        if log["first"] and log["last"]:
+            span = f"  ({log['first']:%b %d %H:%M}-{log['last']:%H:%M})"
+        print(
+            f"  {'Cmd log':<10} {C.BOLD}{log['count']}{C.RESET} stored CLI "
+            f"entries{span}"
+        )
 
 
 def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
@@ -1486,11 +1742,19 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
         )
         written.append(Path("changes.txt"))
 
+    if mode in ("locks", "all"):
+        locks_path = report_dir / "locks_and_log.txt"
+        write_file(locks_path, build_locks_report(loaded))
+        written.append(Path("locks_and_log.txt"))
+
     has_scoring = (report_dir / "scoring").is_dir()
     has_commands = (report_dir / "commands").is_dir()
+    has_locks = (report_dir / "locks_and_log.txt").is_dir()
     effective_mode = (
         "all"
         if has_scoring and has_commands
+        else "locks"
+        if has_locks and not has_scoring and not has_commands
         else "score"
         if has_scoring
         else "commands"
@@ -1532,6 +1796,8 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
             loaded.pdus,
             report_dir / "commands" / "ALL_COMMANDS.txt",
         )
+    if mode in ("locks", "all"):
+        print_locks(loaded)
     print_written(report_dir, written)
 
 
@@ -1546,7 +1812,7 @@ def main(argv=None) -> int:
     parser.add_argument("pka", nargs="?", help="path to a .pka or .pkt file")
     parser.add_argument(
         "--mode",
-        choices=("score", "commands", "all"),
+        choices=("score", "commands", "all", "locks"),
         help="skip the interactive menu",
     )
     parser.add_argument(
