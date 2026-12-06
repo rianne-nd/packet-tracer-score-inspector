@@ -1764,8 +1764,8 @@ def build_guide_report(loaded: Loaded) -> str:
     add(f"Graded total: {analysis.total:,} points across "
         f"{len(analysis.checks):,} checks.")
     if lock_info["enabled"] is False:
-        add("NOTE: this copy has the locking tree DISABLED (enabled=\"no\"):")
-        add("the locks below were authored but may not be active here.")
+        add("NOTE: pristine copy (locking tree enabled=\"no\") - Packet Tracer")
+        add("still enforces the per-device tab locks below.")
     add("")
 
     add("=" * 74)
@@ -1916,10 +1916,13 @@ def build_locks_report(loaded: Loaded) -> str:
     ]
     if lock_info["enabled"] is False:
         lines.append(
-            "NOTE: this copy of the activity has the locking tree DISABLED "
-            "(enabled=\"no\"):"
+            "NOTE: pristine copy - the locking tree ships DISABLED "
+            "(enabled=\"no\")."
         )
-        lines.append("these locks were authored but are not active here.")
+        lines.append(
+            "Packet Tracer still enforces the per-device tab locks "
+            "(verified live)."
+        )
     lines.append("")
     if locked_tabs:
         lines.append("LOCKS PER DEVICE (activity locking tree)")
@@ -2008,7 +2011,7 @@ def print_locks(loaded: Loaded) -> None:
         name for name, tabs in locked_tabs.items() if "Device Use CLI Tab" in tabs
     )
     if lock_info["enabled"] is False:
-        print('  Note: the locking tree is DISABLED (enabled="no") in this copy.')
+        print('  Note: pristine copy (tree enabled="no") - tab locks are still enforced.')
     if cli_locked:
         print(f"  CLI tab locked on: {', '.join(cli_locked)}")
     else:
