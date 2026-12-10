@@ -53,6 +53,10 @@ Everything is generated locally by deterministic Python. **No AI or LLM is used 
    5  Step-by-step guide
       How to reach each device, the IPs, and the commands.
 
+   6  Graded scope only
+      Paste blocks for only what Check Results scores, plus a warning
+      list of devices that differ but are not graded.
+
    Q  Quit
 
   Choice [3]:
@@ -88,6 +92,7 @@ All output goes into one folder next to the activity, so nothing is scattered ar
 ├── README.txt                      what the report contains
 ├── changes.txt                     answer-vs-start config diff
 ├── locks_and_log.txt               per-device tab locks + the stored command log
+├── GRADED_SCOPE.txt                what Check Results scores + blocks for those devices only
 ├── GUIDE.txt                       step-by-step guide (access, IPs, commands)
 ├── scoring/
 │   ├── scoring_all.txt             every graded check (can be large)
@@ -102,6 +107,20 @@ All output goes into one folder next to the activity, so nothing is scattered ar
 Running the tool again only rewrites the section you chose, so you can view
 the scoring criteria, return to the menu, and add the config commands without
 losing the first report.
+
+---
+
+## Graded scope (v1.4)
+
+The Activity Wizard keeps every item in the file's grading tree even when
+the instructor does not include it in the live score. Verified Dec 10, 2026:
+a branch whose head node carries `checkType="1"` is scored; `checkType="0"`
+branches are reference-only. When a file mixes both, the summary shows the
+real graded total, and mode **6** (`--mode graded`) writes
+`GRADED_SCOPE.txt`: the graded branches, paste blocks for only those
+devices, and a warning list of ungraded devices whose start config still
+differs from the answer (configure those only if a live demo - ping, FTP,
+browsing - must pass through them).
 
 ---
 

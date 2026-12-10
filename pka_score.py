@@ -13,7 +13,7 @@ Usage:
     it loads the activity, shows a summary, and asks what you want to see.
 
 Options:
-    --mode {score,commands,all,locks,guide}  skip the interactive menu
+    --mode {score,commands,all,locks,guide,graded}  skip the interactive menu
     --outdir DIR                  where to create <name>_report
     --no-pause                    never wait for Enter (scripting)
     --quiet                       write files without console output
@@ -36,7 +36,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "PKA Score Inspector"
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.4.0"
 WIDTH = 78
 
 HERE = Path(__file__).resolve().parent
@@ -333,6 +333,50 @@ def collect_checks(root: ET.Element):
         walk(sec, [])
 
     return sections, checks
+
+
+def grading_scope(root: ET.Element):
+    """Which grading branches Check Results actually scores.
+
+    Packet Tracer keeps every wizard item in COMPARISONS even when the
+    instructor does not include it in the live score. Empirically
+    (verified against a live Check Results on Dec 10, 2026: a
+    two-device paste scored 100% while the tree held ~18k points) a
+    branch whose head NODE carries checkType="1" is graded;
+    checkType="0" branches are reference-only. Branches without the
+    attribute are treated as graded.
+    """
+    comp = root.find(".//COMPARISONS")
+    if comp is None:
+        return {}
+    top = comp.find("NODE")
+    if top is None:
+        return {}
+    scope = {}
+    for sec in [c for c in top if c.tag == "NODE"]:
+        name = (sec.findtext("NAME") or "").strip()
+        head = sec.find("NAME")
+        check_type = head.attrib.get("checkType", "1") if head is not None else "1"
+        points = 0
+        checks = 0
+        stack = [sec]
+        while stack:
+            node = stack.pop()
+            kids = [c for c in node if c.tag == "NODE"]
+            if kids:
+                stack.extend(kids)
+                continue
+            pts = _pts(node)
+            if pts > 0:
+                points += pts
+                checks += 1
+        scope[name] = {
+            "check_type": check_type,
+            "graded": check_type != "0",
+            "points": points,
+            "checks": checks,
+        }
+    return scope
 
 
 class Analysis:
@@ -1113,6 +1157,69 @@ def build_all_commands(snapshots, start_idx: int, answer_idx: int):
     return per_device, unchanged
 
 
+def build_graded_report(loaded: Loaded) -> str:
+    """Paste blocks for only what Check Results scores, plus a warning
+    list of devices that differ from the answer but are not graded."""
+    scope = loaded.grading
+    bar = "=" * 74
+    lines = []
+    ap = lines.append
+    ap(bar)
+    ap("GRADED SCOPE - what Check Results actually scores in this activity")
+    ap(bar)
+    if not scope:
+        ap("")
+        ap("  No grading tree found - nothing to scope.")
+        return "\n".join(lines) + "\n"
+    graded = {n for n, i in scope.items() if i["graded"]}
+    gpts = sum(i["points"] for n, i in scope.items() if i["graded"])
+    gchk = sum(i["checks"] for n, i in scope.items() if i["graded"])
+    rpts = sum(i["points"] for n, i in scope.items() if not i["graded"])
+    rchk = sum(i["checks"] for n, i in scope.items() if not i["graded"])
+    rcount = sum(1 for i in scope.values() if not i["graded"])
+    ap("")
+    ap(f"  GRADED    : {gpts:,} pts across {gchk:,} checks")
+    for name in sorted(n for n, i in scope.items() if i["graded"]):
+        info = scope[name]
+        ap(f"    - {name}  ({info['points']:,} pts, {info['checks']:,} checks)")
+    ap(f"  REFERENCE : {rpts:,} pts across {rchk:,} checks in {rcount} branch(es)")
+    ap("    (kept in the file by the Activity Wizard, but Check Results does")
+    ap("     not score them - verified live against a 100% two-device paste)")
+
+    if loaded.has_configs:
+        ap("")
+        ap(bar)
+        ap("PASTE BLOCKS - graded devices only")
+        ap(bar)
+        for name in sorted(loaded.per_device):
+            if name not in graded:
+                continue
+            model, commands = loaded.per_device[name]
+            ap("")
+            ap("=" * 70)
+            ap(f"# {name}  ({model})")
+            ap("=" * 70)
+            ap(commands.rstrip())
+        differs = [n for n in sorted(loaded.per_device) if n not in graded]
+        if differs:
+            ap("")
+            ap("-" * 70)
+            ap("NOT GRADED, BUT THE START CONFIG DIFFERS FROM THE ANSWER")
+            ap("-" * 70)
+            ap("  These are not scored, and you lose nothing by skipping them.")
+            ap("  Configure one anyway ONLY if a live demo (ping, FTP, web")
+            ap("  browsing) must pass through it:")
+            for n in differs:
+                model, commands = loaded.per_device[n]
+                count = len([l for l in commands.splitlines() if l.strip()])
+                ap(f"    - {n} ({model}): {count} command lines would change")
+    else:
+        ap("")
+        ap("  (no running configs in this file - blocks not available)")
+    ap("")
+    return "\n".join(lines) + "\n"
+
+
 def build_changes_report(snapshots, start_idx: int, answer_idx: int) -> str:
     start = snapshots[start_idx]
     answer = snapshots[answer_idx]
@@ -1477,6 +1584,16 @@ def ask_mode(default: str = "3") -> str:
         f"from the file.{C.RESET}"
     )
     print()
+    print(f"   {C.BOLD}6{C.RESET}  Graded scope only")
+    print(
+        f"      {C.DIM}Paste blocks for only what Check Results scores, plus a"
+        f"{C.RESET}"
+    )
+    print(
+        f"      {C.DIM}warning list of devices that differ but are not graded."
+        f"{C.RESET}"
+    )
+    print()
     print(f"   {C.BOLD}Q{C.RESET}  Quit")
     while True:
         try:
@@ -1495,9 +1612,11 @@ def ask_mode(default: str = "3") -> str:
             return "locks"
         if choice in ("5", "guide", "g", "steps"):
             return "guide"
+        if choice in ("6", "graded", "grade", "scope"):
+            return "graded"
         if choice in ("q", "quit", "exit"):
             return "quit"
-        print(f"  {C.YELLOW}Please type 1, 2, 3, 4, 5 or Q.{C.RESET}")
+        print(f"  {C.YELLOW}Please type 1, 2, 3, 4, 5, 6 or Q.{C.RESET}")
 
 
 class Loaded:
@@ -1515,6 +1634,7 @@ class Loaded:
         self.unchanged = []
         self.endpoints = {}
         self.pdus = []
+        self.grading = grading_scope(root)
 
         if self.has_configs:
             self.start_idx, self.answer_idx = pick_snapshots(
@@ -2072,6 +2192,22 @@ def print_file_card(loaded: Loaded) -> None:
             f"  {'Note':<10} {C.YELLOW}no grading tree found "
             f"(this looks like a plain topology){C.RESET}"
         )
+    grading = getattr(loaded, "grading", {})
+    ref = {n: i for n, i in grading.items() if not i["graded"]}
+    if grading and ref:
+        graded = {n: i for n, i in grading.items() if i["graded"]}
+        gpts = sum(i["points"] for i in graded.values())
+        gdev = ", ".join(sorted(graded)) if graded else "-"
+        rpts = sum(i["points"] for i in ref.values())
+        print(
+            f"  {'Graded':<10} {C.BOLD}{gpts:,}{C.RESET} pts in "
+            f"{C.BOLD}{len(graded)}{C.RESET} branch(es): {gdev}"
+        )
+        print(
+            f"  {'Ref-only':<10} {rpts:,} pts in {len(ref)} branch(es) "
+            f"{C.DIM}(stored in the file, NOT scored by Check Results)"
+            f"{C.RESET}"
+        )
     if loaded.has_configs:
         line = f"  {'Devices':<10} {len(loaded.per_device)} need work"
         if loaded.unchanged:
@@ -2104,7 +2240,7 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
     report_dir = outdir / f"{pka.stem}_report"
     written = []
 
-    if mode in ("commands", "all") and not loaded.has_configs:
+    if mode in ("commands", "all", "graded") and not loaded.has_configs:
         raise ToolError(
             "This file has no running-config text, so there is nothing to "
             "build commands from. It may be a plain topology rather than a "
@@ -2142,6 +2278,11 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
         write_file(locks_path, build_locks_report(loaded))
         written.append(Path("locks_and_log.txt"))
 
+    if mode == "graded":
+        graded_path = report_dir / "GRADED_SCOPE.txt"
+        write_file(graded_path, build_graded_report(loaded))
+        written.append(Path("GRADED_SCOPE.txt"))
+
     if mode in ("guide", "all"):
         guide_path = report_dir / "GUIDE.txt"
         write_file(guide_path, build_guide_report(loaded))
@@ -2149,8 +2290,9 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
 
     has_scoring = (report_dir / "scoring").is_dir()
     has_commands = (report_dir / "commands").is_dir()
-    has_locks = (report_dir / "locks_and_log.txt").is_dir()
-    has_guide = (report_dir / "GUIDE.txt").is_dir()
+    has_locks = (report_dir / "locks_and_log.txt").is_file()
+    has_guide = (report_dir / "GUIDE.txt").is_file()
+    has_graded = (report_dir / "GRADED_SCOPE.txt").is_file()
     effective_mode = (
         "all"
         if has_scoring and has_commands
@@ -2158,6 +2300,8 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
         if has_guide and not has_scoring and not has_commands
         else "locks"
         if has_locks and not has_scoring and not has_commands
+        else "graded"
+        if has_graded and not has_scoring and not has_commands
         else "score"
         if has_scoring
         else "commands"
@@ -2215,7 +2359,7 @@ def main(argv=None) -> int:
     parser.add_argument("pka", nargs="?", help="path to a .pka or .pkt file")
     parser.add_argument(
         "--mode",
-        choices=("score", "commands", "all", "locks", "guide"),
+        choices=("score", "commands", "all", "locks", "guide", "graded"),
         help="skip the interactive menu",
     )
     parser.add_argument(
