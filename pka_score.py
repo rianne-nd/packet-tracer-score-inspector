@@ -13,7 +13,7 @@ Usage:
     it loads the activity, shows a summary, and asks what you want to see.
 
 Options:
-    --mode {score,commands,all,locks,guide,graded}  skip the interactive menu
+    --mode {score,commands,all,locks,guide,graded,minimal}  skip the interactive menu
     --outdir DIR                  where to create <name>_report
     --no-pause                    never wait for Enter (scripting)
     --quiet                       write files without console output
@@ -36,7 +36,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "PKA Score Inspector"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 WIDTH = 78
 
 HERE = Path(__file__).resolve().parent
@@ -1220,6 +1220,286 @@ def build_graded_report(loaded: Loaded) -> str:
     return "\n".join(lines) + "\n"
 
 
+ABSOLUTE_FAMILIES = (
+    "switchport trunk ",
+    "switchport mode ",
+    "switchport access vlan ",
+    "switchport voice vlan ",
+    "description ",
+    "duplex ",
+    "speed ",
+    "mtu ",
+)
+
+
+def build_minimal_commands(start_lines, answer_lines, model) -> str:
+    """Least-typing block: emit only the lines that truly change the config.
+
+    Same conservative negation rules as build_commands(), but a changed
+    section re-emits only its added/removed lines instead of the whole
+    section. New router interfaces and tunnels get a trailing
+    'no shutdown' (they default to admin-down - the known blank-router
+    gap). Named/numbered ACLs that are edited are rebuilt wholesale
+    because per-line edits break ACL order semantics."""
+    start = parse_config(start_lines)
+    answer = parse_config(answer_lines)
+    is_switch = _looks_like_switch(model)
+
+    def norm(line):
+        return " ".join(line.split())
+
+    start_globals = [e[1] for e in start if e[0] == "global"]
+    start_sections = {e[1]: e[2] for e in start if e[0] == "section"}
+
+    g_adds = []
+    g_rems = []
+    notes = []
+
+    def covered_by_add(line):
+        fam = line.strip()
+        base = fam[3:] if fam.startswith("no ") else fam
+        parts = base.split()
+        base = parts[0] if parts else base
+        return any(a == base or a.startswith(base + " ") for a in answer_globals)
+
+    answer_globals = {e[1] for e in answer if e[0] == "global"}
+    for entry in answer:
+        if entry[0] == "global" and entry[1] not in start_globals:
+            g_adds.append(entry[1])
+    for global_line in start_globals:
+        if global_line in answer_globals:
+            continue
+        negated = RE_ENABLE.get(global_line) or negate(global_line)
+        if negated:
+            g_rems.append(negated)
+        elif not covered_by_add(global_line):
+            notes.append(
+                "! note: '" + global_line + "' was configured at the start and is "
+                "gone from the answer - remove it manually if it is graded"
+            )
+
+    acl_nums = sorted(
+        {
+            line.split()[1]
+            for line in set(g_adds + g_rems)
+            if line.startswith("access-list ")
+        }
+    )
+    for num in acl_nums:
+        ace_adds = [l for l in g_adds if l.startswith("access-list " + num + " ")]
+        ace_rems = [l for l in g_rems if l.startswith("access-list " + num + " ")]
+        if not (ace_adds and ace_rems):
+            continue
+        rebuild = [
+            e[1]
+            for e in answer
+            if e[0] == "global" and e[1].startswith("access-list " + num + " ")
+        ]
+        g_adds = [l for l in g_adds if l not in ace_adds]
+        g_rems = [l for l in g_rems if l not in ace_rems]
+        g_adds = ["no access-list " + num] + rebuild + g_adds
+
+    s_adds = []
+    s_notes = []
+    answer_headers = set()
+    for entry in answer:
+        if entry[0] != "section":
+            continue
+        header, subs = entry[1], entry[2]
+        answer_headers.add(header)
+        old = start_sections.get(header)
+        if old is None:
+            body = [s for s in subs if not s.strip().startswith("license udi ")]
+            if (
+                header.startswith("interface ")
+                and (not is_switch or header.startswith("interface Tunnel"))
+                and any(
+                    s.strip().startswith(
+                        ("ip address ", "ip address dhcp", "ipv6 address ", "tunnel source ")
+                    )
+                    for s in subs
+                )
+                and not any(s.strip() == "shutdown" for s in subs)
+                and not any(s.strip() == "no shutdown" for s in subs)
+            ):
+                body.append(" no shutdown")
+            s_adds.append(header)
+            s_adds.extend(body)
+            s_adds.append("exit")
+            continue
+
+        old_set = {norm(s) for s in old if s.strip()}
+        new_set = {norm(s) for s in subs if s.strip()}
+        if old_set == new_set:
+            continue
+        if header.startswith("ip access-list"):
+            s_adds.append("no " + header)
+            s_adds.append(header)
+            s_adds.extend(subs)
+            s_adds.append("exit")
+            continue
+        section_rems = []
+        section_adds = []
+        add_norms = set()
+        for sub in old:
+            n = norm(sub)
+            if not sub.strip() or n in new_set:
+                continue
+            negated = negate(sub.strip())
+            if negated is None or norm(negated) in new_set:
+                continue
+            if norm(negated) in add_norms:
+                continue
+            family = next((f for f in ABSOLUTE_FAMILIES if n.startswith(f)), None)
+            if family is not None and any(a.startswith(family) for a in new_set):
+                continue
+            section_rems.append(" " + negated)
+            add_norms.add(norm(negated))
+        for sub in subs:
+            if sub.strip() and norm(sub) not in old_set:
+                if norm(sub) in add_norms:
+                    continue
+                section_adds.append(sub)
+                add_norms.add(norm(sub))
+        if section_rems or section_adds:
+            s_adds.append(header)
+            s_adds.extend(section_rems)
+            s_adds.extend(section_adds)
+            s_adds.append("exit")
+
+    for entry in start:
+        if entry[0] != "section":
+            continue
+        header, subs = entry[1], entry[2]
+        if header in answer_headers:
+            continue
+        negs = []
+        for s in subs:
+            if not s.strip():
+                continue
+            n = negate(s.strip())
+            if n:
+                negs.append(n)
+        if header.startswith("line ") and any(
+            h.startswith("line ") for h in answer_headers
+        ):
+            s_notes.append(
+                "! note: old '" + header + "' block is still configured - the answer "
+                "replaced it with another line block; check it manually"
+            )
+        elif negs:
+            s_adds.append(header)
+            s_adds.extend(" " + n for n in negs)
+            s_adds.append("exit")
+        else:
+            s_notes.append(
+                "! note: old '" + header + "' block is still configured - "
+                "remove it manually if it is graded"
+            )
+
+    if not (g_adds or g_rems or s_adds or notes or s_notes):
+        return ""
+
+    out = ["enable", "configure terminal"]
+    out.extend(g_rems)
+    out.extend(g_adds)
+    out.extend(s_adds)
+    out.extend(notes)
+    out.extend(s_notes)
+    out.extend(["end", "write memory"])
+    return "\n".join(out)
+
+
+def build_minimal_report(loaded: Loaded) -> str:
+    """Minimal speed-run: graded devices only, least-typing blocks."""
+    scope = loaded.grading
+    bar = "=" * 74
+    lines = []
+    ap = lines.append
+    ap(bar)
+    ap("MINIMAL MODE - graded devices only, least typing possible")
+    ap(bar)
+    ap("")
+    if scope:
+        graded = {n for n, i in scope.items() if i["graded"]}
+        gpts = sum(i["points"] for n, i in scope.items() if i["graded"])
+        gchk = sum(i["checks"] for n, i in scope.items() if i["graded"])
+        gnames = ", ".join(sorted(graded)) if graded else "-"
+        ap(f"  Graded scope: {gpts:,} pts across {gchk:,} checks - {gnames}")
+        ap("  (full breakdown: run menu 6 - GRADED_SCOPE.txt)")
+    else:
+        graded = set(loaded.per_device)
+        ap("  No grading tree found - listing all devices with config work.")
+    ap("")
+
+    graded_devices = sorted(
+        set(list(loaded.per_device) + list(loaded.unchanged)) & graded
+    )
+    blocks = []
+    already = []
+    manual = []
+    for name in graded_devices:
+        if name not in loaded.per_device:
+            already.append(name)
+            continue
+        model, _full = loaded.per_device[name]
+        base = loaded.snapshots[loaded.start_idx].get(name)
+        ans = loaded.snapshots[loaded.answer_idx].get(name)
+        ans_lines = ans.lines if ans is not None else []
+        commands = build_minimal_commands(
+            base.lines if base is not None else [], ans_lines, model
+        )
+        body = [
+            l.strip()
+            for l in commands.splitlines()
+            if l.strip()
+            and l.strip() not in ("enable", "configure terminal", "end", "write memory")
+            and not l.strip().startswith("!")
+        ]
+        if body:
+            blocks.append((name, model, commands))
+        elif name in loaded.unchanged:
+            already.append(name)
+        else:
+            manual.append(name)
+
+    for name, model, commands in blocks:
+        ap("=" * 70)
+        ap(f"# {name}  ({model})")
+        ap("=" * 70)
+        ap("")
+        ap(commands.rstrip())
+        ap("")
+    if already:
+        ap("Already correct, nothing to paste: " + ", ".join(already))
+        ap("")
+    if manual:
+        ap("Nothing to paste for: " + ", ".join(manual))
+        ap("  (remaining differences have no safe typeable form -")
+        ap("   use menu 2 or menu 6 to see the full blocks)")
+        ap("")
+    no_block = sorted(
+        n
+        for n in graded
+        if n not in loaded.per_device and n not in loaded.unchanged
+    )
+    if no_block:
+        ap("Graded but no CLI block (PC/server/test items - see GUIDE.txt,")
+        ap("menu 5): " + ", ".join(no_block))
+        ap("")
+    ref_differs = [n for n in sorted(loaded.per_device) if n not in graded]
+    if ref_differs:
+        ap("Not graded (skip unless a live demo needs them): " + ", ".join(ref_differs))
+        ap("")
+    ap("Paste each block only into the device named above it.")
+    ap("If a graded item stays red after pasting, open menu 6 (Graded scope)")
+    ap("or menu 2 (Commands) and paste the full block for that device.")
+    ap("")
+    ap("Finish: wait 40-60s for links/OSPF -> Check Results -> save the .pka once.")
+    ap("")
+    return "\n".join(lines) + "\n"
+
+
 def build_changes_report(snapshots, start_idx: int, answer_idx: int) -> str:
     start = snapshots[start_idx]
     answer = snapshots[answer_idx]
@@ -1417,6 +1697,7 @@ def build_report_readme(
     unchanged_count: int,
     endpoint_count: int,
     pdu_count: int,
+    extra_lines=None,
 ) -> str:
     file_lines = ["FILES IN THIS REPORT", "--------------------"]
     if mode in ("score", "all"):
@@ -1440,6 +1721,7 @@ def build_report_readme(
         file_lines += [
             "GUIDE.txt                            step-by-step guide: access, IPs, commands, checks",
         ]
+    file_lines += list(extra_lines or [])
     file_lines += ["README.txt                           this file", ""]
 
     lines = [
@@ -1594,6 +1876,16 @@ def ask_mode(default: str = "3") -> str:
         f"{C.RESET}"
     )
     print()
+    print(f"   {C.BOLD}7{C.RESET}  Minimal (graded only, least typing)")
+    print(
+        f"      {C.DIM}Same graded devices, but each block carries only the lines"
+        f"{C.RESET}"
+    )
+    print(
+        f"      {C.DIM}that truly change the config - skips lines already correct."
+        f"{C.RESET}"
+    )
+    print()
     print(f"   {C.BOLD}Q{C.RESET}  Quit")
     while True:
         try:
@@ -1614,9 +1906,11 @@ def ask_mode(default: str = "3") -> str:
             return "guide"
         if choice in ("6", "graded", "grade", "scope"):
             return "graded"
+        if choice in ("7", "minimal", "min", "mini"):
+            return "minimal"
         if choice in ("q", "quit", "exit"):
             return "quit"
-        print(f"  {C.YELLOW}Please type 1, 2, 3, 4, 5, 6 or Q.{C.RESET}")
+        print(f"  {C.YELLOW}Please type 1, 2, 3, 4, 5, 6, 7 or Q.{C.RESET}")
 
 
 class Loaded:
@@ -2192,22 +2486,6 @@ def print_file_card(loaded: Loaded) -> None:
             f"  {'Note':<10} {C.YELLOW}no grading tree found "
             f"(this looks like a plain topology){C.RESET}"
         )
-    grading = getattr(loaded, "grading", {})
-    ref = {n: i for n, i in grading.items() if not i["graded"]}
-    if grading and ref:
-        graded = {n: i for n, i in grading.items() if i["graded"]}
-        gpts = sum(i["points"] for i in graded.values())
-        gdev = ", ".join(sorted(graded)) if graded else "-"
-        rpts = sum(i["points"] for i in ref.values())
-        print(
-            f"  {'Graded':<10} {C.BOLD}{gpts:,}{C.RESET} pts in "
-            f"{C.BOLD}{len(graded)}{C.RESET} branch(es): {gdev}"
-        )
-        print(
-            f"  {'Ref-only':<10} {rpts:,} pts in {len(ref)} branch(es) "
-            f"{C.DIM}(stored in the file, NOT scored by Check Results)"
-            f"{C.RESET}"
-        )
     if loaded.has_configs:
         line = f"  {'Devices':<10} {len(loaded.per_device)} need work"
         if loaded.unchanged:
@@ -2240,7 +2518,7 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
     report_dir = outdir / f"{pka.stem}_report"
     written = []
 
-    if mode in ("commands", "all", "graded") and not loaded.has_configs:
+    if mode in ("commands", "all", "graded", "minimal") and not loaded.has_configs:
         raise ToolError(
             "This file has no running-config text, so there is nothing to "
             "build commands from. It may be a plain topology rather than a "
@@ -2283,6 +2561,11 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
         write_file(graded_path, build_graded_report(loaded))
         written.append(Path("GRADED_SCOPE.txt"))
 
+    if mode == "minimal":
+        minimal_path = report_dir / "MINIMAL.txt"
+        write_file(minimal_path, build_minimal_report(loaded))
+        written.append(Path("MINIMAL.txt"))
+
     if mode in ("guide", "all"):
         guide_path = report_dir / "GUIDE.txt"
         write_file(guide_path, build_guide_report(loaded))
@@ -2293,9 +2576,12 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
     has_locks = (report_dir / "locks_and_log.txt").is_file()
     has_guide = (report_dir / "GUIDE.txt").is_file()
     has_graded = (report_dir / "GRADED_SCOPE.txt").is_file()
+    has_minimal = (report_dir / "MINIMAL.txt").is_file()
     effective_mode = (
         "all"
         if has_scoring and has_commands
+        else "minimal"
+        if has_minimal and not has_scoring and not has_commands
         else "guide"
         if has_guide and not has_scoring and not has_commands
         else "locks"
@@ -2306,6 +2592,15 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
         if has_scoring
         else "commands"
     )
+    extra_lines = []
+    if (report_dir / "GRADED_SCOPE.txt").is_file():
+        extra_lines.append(
+            "GRADED_SCOPE.txt                what Check Results scores + blocks for those devices only"
+        )
+    if (report_dir / "MINIMAL.txt").is_file():
+        extra_lines.append(
+            "MINIMAL.txt                     graded devices only - least-typing paste blocks"
+        )
     write_file(
         report_dir / "README.txt",
         build_report_readme(
@@ -2318,6 +2613,7 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
             len(loaded.unchanged),
             len(loaded.endpoints),
             len(loaded.pdus),
+            extra_lines=extra_lines,
         ),
     )
     written.append(Path("README.txt"))
@@ -2359,7 +2655,7 @@ def main(argv=None) -> int:
     parser.add_argument("pka", nargs="?", help="path to a .pka or .pkt file")
     parser.add_argument(
         "--mode",
-        choices=("score", "commands", "all", "locks", "guide", "graded"),
+        choices=("score", "commands", "all", "locks", "guide", "graded", "minimal"),
         help="skip the interactive menu",
     )
     parser.add_argument(

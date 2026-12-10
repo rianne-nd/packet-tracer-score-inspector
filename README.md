@@ -57,6 +57,10 @@ Everything is generated locally by deterministic Python. **No AI or LLM is used 
       Paste blocks for only what Check Results scores, plus a warning
       list of devices that differ but are not graded.
 
+   7  Minimal (graded only, least typing)
+      Same graded devices, but each block carries only the lines that
+      truly change the config - skips lines already correct.
+
    Q  Quit
 
   Choice [3]:
@@ -93,6 +97,7 @@ All output goes into one folder next to the activity, so nothing is scattered ar
 ├── changes.txt                     answer-vs-start config diff
 ├── locks_and_log.txt               per-device tab locks + the stored command log
 ├── GRADED_SCOPE.txt                what Check Results scores + blocks for those devices only
+├── MINIMAL.txt                     graded devices only - least-typing paste blocks
 ├── GUIDE.txt                       step-by-step guide (access, IPs, commands)
 ├── scoring/
 │   ├── scoring_all.txt             every graded check (can be large)
@@ -121,6 +126,25 @@ real graded total, and mode **6** (`--mode graded`) writes
 devices, and a warning list of ungraded devices whose start config still
 differs from the answer (configure those only if a live demo - ping, FTP,
 browsing - must pass through them).
+
+---
+
+## Minimal mode (v1.5)
+
+Choose **7** (or `--mode minimal`) and the tool writes **MINIMAL.txt**:
+paste blocks for the graded devices only, where each block carries just
+the lines that actually change the starting config (a line already
+correct in the start file is never re-typed). Two extras keep it safe:
+
+- new router interfaces and tunnels in the answer get a `no shutdown`
+  line (router ports and tunnels default to admin-down - the gap that
+  bit a blank Disaster-Recovery router), and
+- `license udi ...` lines are dropped: Packet Tracer writes that line
+  into every router by itself.
+
+If the remaining differences have no safe typeable form, the device is
+listed with a note instead of a wrong block. This is the fastest mode on
+exam day; mode 6 is the audit view, mode 2/3 the full reference.
 
 ---
 
@@ -211,6 +235,8 @@ python pka_score.py activity.pka --mode score
 python pka_score.py activity.pka --mode commands --no-pause
 python pka_score.py activity.pka --mode locks --no-pause
 python pka_score.py activity.pka --mode guide --no-pause
+python pka_score.py activity.pka --mode graded --no-pause
+python pka_score.py activity.pka --mode minimal --no-pause
 python pka_score.py activity.pka --mode all --outdir C:\reports
 ```
 
@@ -218,7 +244,9 @@ python pka_score.py activity.pka --mode all --outdir C:\reports
 | --- | --- |
 | `--mode score` | Only the scoring criteria. |
 | `--mode commands` | Only the config commands + endpoints. |
-| `--mode all` | Both. |
+| `--mode graded` | Only the branches Check Results scores (v1.4). |
+| `--mode minimal` | Graded devices, least-typing blocks (v1.5). |
+| `--mode all` | Both scoring and commands. |
 | `--outdir DIR` | Put `<activity>_report` somewhere other than next to the file. |
 | `--no-pause` | Skip the final Enter prompt (the menu still appears). |
 | `--quiet` | Write the files without console output. |
