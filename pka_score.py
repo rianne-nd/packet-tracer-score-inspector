@@ -36,7 +36,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "PKA Score Inspector"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 WIDTH = 78
 
 HERE = Path(__file__).resolve().parent
@@ -258,7 +258,19 @@ def decode_file(path: Path) -> str:
     return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
 
 
+XML_SANITIZED = False
+
+# Raw control bytes (banner motd uses ^C as its delimiter) make the XML
+# inside some modern .pka files non-well-formed. Replace them before
+# parsing; the flag surfaces a warning in the console card.
+_CONTROL_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
 def parse_xml(text: str) -> ET.Element:
+    global XML_SANITIZED
+    if _CONTROL_CHARS.search(text):
+        text = _CONTROL_CHARS.sub(" ", text)
+        XML_SANITIZED = True
     try:
         return ET.fromstring(text)
     except ET.ParseError:
@@ -280,14 +292,22 @@ def parse_xml(text: str) -> ET.Element:
 # Grading tree
 # --------------------------------------------------------------------------
 class Check:
-    __slots__ = ("section", "path", "points", "component", "value")
+    __slots__ = ("section", "path", "points", "component", "value", "check_type")
 
-    def __init__(self, section, path, points, component, value):
+    def __init__(self, section, path, points, component, value, check_type="2"):
         self.section = section
         self.path = path
         self.points = points
         self.component = component
         self.value = value
+        self.check_type = check_type
+
+    @property
+    def graded(self) -> bool:
+        """Packet Tracer's official checkType enum (Tree_Node API):
+        0=Blank (not assessed), 1=Half (container with mixed children),
+        2=Full (a graded item). Only Full leaves are scored."""
+        return self.check_type == "2"
 
     @property
     def name(self) -> str:
@@ -328,7 +348,12 @@ def collect_checks(root: ET.Element):
             name_node = node.find("NAME")
             value = name_node.attrib.get("nodeValue", "") if name_node is not None else ""
             component = (node.findtext("COMPONENTS") or "").strip()
-            checks.append(Check(sec_name, path, points, component, value))
+            check_type = (
+                name_node.attrib.get("checkType", "2")
+                if name_node is not None
+                else "2"
+            )
+            checks.append(Check(sec_name, path, points, component, value, check_type))
 
         walk(sec, [])
 
@@ -338,13 +363,14 @@ def collect_checks(root: ET.Element):
 def grading_scope(root: ET.Element):
     """Which grading branches Check Results actually scores.
 
-    Packet Tracer keeps every wizard item in COMPARISONS even when the
-    instructor does not include it in the live score. Empirically
-    (verified against a live Check Results on Dec 10, 2026: a
-    two-device paste scored 100% while the tree held ~18k points) a
-    branch whose head NODE carries checkType="1" is graded;
-    checkType="0" branches are reference-only. Branches without the
-    attribute are treated as graded.
+    checkType is Packet Tracer's official grade flag on every NAME node
+    (PT Extensions API Tree_Node): 0=Blank (not assessed), 1=Half (a
+    container with a mix of assessed and unassessed children), 2=Full
+    (a graded item). The graded set is therefore exactly the leaves
+    with checkType="2" - branch heads are containers, never score.
+    Verified against live Check Results runs (a two-device paste scored
+    100% on a file whose raw tree held ~18k points) and against the
+    official Activity Wizard documentation.
     """
     comp = root.find(".//COMPARISONS")
     if comp is None:
@@ -367,12 +393,16 @@ def grading_scope(root: ET.Element):
                 stack.extend(kids)
                 continue
             pts = _pts(node)
-            if pts > 0:
+            if pts <= 0:
+                continue
+            nm = node.find("NAME")
+            leaf_ct = nm.attrib.get("checkType", "2") if nm is not None else "2"
+            if leaf_ct == "2":
                 points += pts
                 checks += 1
         scope[name] = {
             "check_type": check_type,
-            "graded": check_type != "0",
+            "graded": checks > 0,
             "points": points,
             "checks": checks,
         }
@@ -385,6 +415,9 @@ class Analysis:
         self.version = version
         self.sections, self.checks = collect_checks(root)
         self.total = sum(c.points for c in self.checks)
+        self.graded_points = sum(c.points for c in self.checks if c.graded)
+        self.graded_checks = sum(1 for c in self.checks if c.graded)
+        self.ref_points = self.total - self.graded_points
         self.by_comp = {}
         self.by_sec = {}
         for check in self.checks:
@@ -398,12 +431,13 @@ class Analysis:
 # Running configs / snapshots
 # --------------------------------------------------------------------------
 class Device:
-    __slots__ = ("name", "model", "lines")
+    __slots__ = ("name", "model", "lines", "startup")
 
-    def __init__(self, name, model, lines):
+    def __init__(self, name, model, lines, startup=None):
         self.name = name
         self.model = model
         self.lines = lines
+        self.startup = startup or []
 
 
 def collect_snapshots(root: ET.Element):
@@ -424,7 +458,14 @@ def collect_snapshots(root: ET.Element):
                     line.text if line.text is not None else ""
                     for line in running.findall("LINE")
                 ]
-            devices[name] = Device(name, model, lines)
+            startup = engine.find("STARTUPCONFIG")
+            startup_lines = []
+            if startup is not None:
+                startup_lines = [
+                    line.text if line.text is not None else ""
+                    for line in startup.findall("LINE")
+                ]
+            devices[name] = Device(name, model, lines, startup_lines)
         if devices:
             snapshots.append(devices)
     return snapshots
@@ -446,7 +487,15 @@ def collect_endpoint_settings(root: ET.Element):
         if not model:
             continue
         info = {"model": model, "ports": []}
+        # PT 9 grades the Default Gateway from ENGINE>GATEWAY (the Desktop
+        # field); PORT_GATEWAY is the per-port value the grader ignores.
         gateway = (engine.findtext("GATEWAY") or "").strip()
+        dns_client = engine.find("DNS_CLIENT")
+        info["dns"] = (
+            (dns_client.findtext("SERVER_IP") or "").strip()
+            if dns_client is not None
+            else ""
+        )
         index = 0
         for port in engine.iter("PORT"):
             port_ip = (port.findtext("IP") or "").strip()
@@ -460,7 +509,7 @@ def collect_endpoint_settings(root: ET.Element):
                     "name": label,
                     "ip": port_ip,
                     "mask": (port.findtext("SUBNET") or "").strip(),
-                    "gw": (port.findtext("PORT_GATEWAY") or "").strip() or gateway,
+                    "gw": gateway or (port.findtext("PORT_GATEWAY") or "").strip(),
                 }
             )
         if info["ports"]:
@@ -484,22 +533,35 @@ def collect_pdus(root: ET.Element):
                 ref[value] = name
 
     pdus = []
-    for scenario in root.iter("SCENARIO"):
-        for pdu in scenario.findall("PDU"):
-            src = (pdu.findtext("SOURCE") or "").strip()
-            dest = pdu.find("DESTINATION")
-            dst = dest.attrib.get("device", "") if dest is not None else ""
-            ip_node = pdu.find(".//DSTADDR")
-            dst_ip = (ip_node.text or "").strip() if ip_node is not None else ""
-            points_text = pdu.findtext("POINTS") or "0"
-            pdus.append(
-                {
-                    "src": ref.get(src, src),
-                    "dst": ref.get(dst, dst),
-                    "dstip": dst_ip,
-                    "points": int(points_text) if points_text.strip().isdigit() else 0,
-                }
-            )
+    blocks = list(root.iter("PACKETTRACER5"))
+    for block_index, block in enumerate(blocks):
+        block_label = "start"
+        if len(blocks) > 1 and block_index == len(blocks) - 1:
+            block_label = "answer"
+        elif block_index > 0:
+            block_label = f"snapshot {block_index + 1}"
+        for scenario in block.iter("SCENARIO"):
+            for pdu in scenario.findall("PDU"):
+                src = (pdu.findtext("SOURCE") or "").strip()
+                dest = pdu.find("DESTINATION")
+                dst = dest.attrib.get("device", "") if dest is not None else ""
+                ip_node = pdu.find(".//DSTADDR")
+                dst_ip = (ip_node.text or "").strip() if ip_node is not None else ""
+                points_text = pdu.findtext("POINTS") or "0"
+                condition = (pdu.findtext("TEST_CONDITION") or "").strip()
+                pdus.append(
+                    {
+                        "src": ref.get(src, src),
+                        "dst": ref.get(dst, dst),
+                        "dstip": dst_ip,
+                        "points": int(points_text)
+                        if points_text.strip().isdigit()
+                        else 0,
+                        "block": block_label,
+                        "condition": condition,
+                        "graded": condition not in ("", "0"),
+                    }
+                )
     return pdus
 
 
@@ -886,6 +948,8 @@ _EXPLAIN_RULES = [
     (r"^cdp run$", "enable CDP globally (CDP Enabled check)"),
     (r"^no cdp run$", "disable CDP globally"),
     (r"^cdp enable$", "enable CDP on the interface"),
+    (r"^crypto key generate rsa$", "generate the SSH/RSA encryption key (graded under Security)"),
+    (r"^1024$", "key size in bits - the answer to the crypto key prompt"),
     (r"^vlan (\S+)$", "create VLAN {0} (VLAN checks)"),
     (r"^name (\S+)$", "name the VLAN {0}"),
     (r"^switchport mode (\S+)$", "set the port to {0} mode"),
@@ -968,8 +1032,12 @@ SKIP_PATH = (
 
 
 def is_key_check(check: Check) -> bool:
-    if any(s in "/".join(check.path) for s in SKIP_PATH):
-        return False
+    if not check.graded:
+        # SKIP_PATH de-noises the ungraded reference tree. Graded items are
+        # always key-worthy - a 10-point LINES check matters more than the
+        # noise this filter used to hide.
+        if any(s in "/".join(check.path) for s in SKIP_PATH):
+            return False
     return check.points >= 2 or check.name in KEY_NAMES
 
 
@@ -988,7 +1056,8 @@ def fmt_check(check: Check) -> str:
     label = COMP_LABEL.get(check.component, check.component)
     value = fmt_value(check.value)
     suffix = f"   ->  {value}" if value else ""
-    return f"{check.points:>2}p [{label:<9}] {path}{suffix}"
+    marker = " [graded]" if check.graded else " [ref]"
+    return f"{check.points:>2}p [{label:<9}] {path}{suffix}{marker}"
 
 
 def write_file(path: Path, text: str) -> None:
@@ -1009,10 +1078,13 @@ def write_scoring_files(scoring_dir: Path, analysis: Analysis):
     all_lines = [
         f"Packet Tracer scoring report - {analysis.pka.name}",
         f"PT file version: {analysis.version}",
-        f"Total graded points: {analysis.total:,}",
-        f"Total individual checks: {len(analysis.checks):,}",
+        f"Graded points (checkType=2 leaves): {analysis.graded_points:,}",
+        f"Reference-only points (in the file, NOT scored): {analysis.ref_points:,}",
+        f"All-branch total: {analysis.total:,}",
+        f"Total individual checks: {len(analysis.checks):,} "
+        f"({analysis.graded_checks:,} graded)",
         "",
-        "Points by category:",
+        "Points by category (all branches, graded + reference):",
     ]
     for label, value in sorted(analysis.by_comp.items(), key=lambda kv: -kv[1]):
         all_lines.append(f"  {COMP_LABEL.get(label, label):<10} {value:,}")
@@ -1028,23 +1100,30 @@ def write_scoring_files(scoring_dir: Path, analysis: Analysis):
         sec_checks = [c for c in analysis.checks if c.section == sec]
         if not sec_checks:
             continue
+        gsec = sum(c.points for c in sec_checks if c.graded)
+        gcnt = sum(1 for c in sec_checks if c.graded)
+        rsec = sum(c.points for c in sec_checks) - gsec
         all_lines.append("")
         all_lines.append(
-            f"### {sec}  ({sum(c.points for c in sec_checks):,} pts, "
-            f"{len(sec_checks):,} checks)"
+            f"### {sec}  (graded {gsec:,} pts / {gcnt:,} checks; "
+            f"reference-only {rsec:,} pts)"
         )
         for check in sec_checks:
             all_lines.append(fmt_check(check))
 
     key_lines = [
         f"KEY SCORING CHECKS - {analysis.pka.name}",
-        "(2+ point checks, plus the important addressing / gateway / CDP checks)",
-        f"Total points in activity: {analysis.total:,}",
+        "(graded items only: 2+ points, plus the important addressing /",
+        "gateway / CDP checks)",
+        f"Graded points in activity: {analysis.graded_points:,} "
+        f"across {analysis.graded_checks:,} items",
         "",
     ]
     for sec in analysis.sections:
         sec_checks = [
-            c for c in analysis.checks if c.section == sec and is_key_check(c)
+            c
+            for c in analysis.checks
+            if c.section == sec and c.graded and is_key_check(c)
         ]
         if not sec_checks:
             continue
@@ -1072,8 +1151,13 @@ def print_scoring(analysis: Analysis, full_path: Path, key_path: Path) -> None:
         return
     print(f"  File          : {analysis.pka.name}")
     print(f"  PT version    : {analysis.version}")
-    print(f"  Graded points : {analysis.total:,}")
-    print(f"  Checks        : {len(analysis.checks):,}")
+    print(f"  Graded points : {analysis.graded_points:,}  (checkType=2 leaves)")
+    print(f"  Reference-only: {analysis.ref_points:,}  (in the file, NOT scored)")
+    print(f"  All-branch total: {analysis.total:,}")
+    print(
+        f"  Checks        : {len(analysis.checks):,} "
+        f"({analysis.graded_checks:,} graded)"
+    )
     print()
     print(
         wrap(
@@ -1081,7 +1165,9 @@ def print_scoring(analysis: Analysis, full_path: Path, key_path: Path) -> None:
             "of that tree is one check with a point value and an expected value "
             "(the answer key). Packet Tracer adds the points you earn and turns "
             "the total into a percentage, so a 5-point check matters more than "
-            "a 1-point check."
+            "a 1-point check. Only items the author marked Full (checkType=2) "
+            "are scored: [graded] lines are the real exam, [ref] lines are "
+            "stored but not scored."
         )
     )
 
@@ -1106,21 +1192,22 @@ def print_scoring(analysis: Analysis, full_path: Path, key_path: Path) -> None:
             f"  {label:<26} {value:>7,}  {pct:>5.1f}%  {bar}"
         )
 
-    section("KEY CHECKS (2+ points, plus addressing / gateway / CDP)")
+    section("KEY CHECKS (graded items: 2+ points, plus addressing / gateway / CDP)")
     key_count = 0
     key_points = 0
     for sec in analysis.sections:
         sec_checks = [c for c in analysis.checks if c.section == sec]
-        key = [c for c in sec_checks if is_key_check(c)]
+        key = [c for c in sec_checks if c.graded and is_key_check(c)]
         if not key:
             continue
         key_count += len(key)
         key_points += sum(c.points for c in key)
+        graded_pts = sum(c.points for c in sec_checks if c.graded)
+        graded_cnt = sum(1 for c in sec_checks if c.graded)
         print()
         print(
             f"  {C.BOLD}{sec}{C.RESET}  "
-            f"({sum(c.points for c in sec_checks):,} pts, "
-            f"{len(sec_checks):,} checks)"
+            f"(graded {graded_pts:,} pts / {graded_cnt:,} items)"
         )
         for check in key:
             print(f"    {fmt_check(check)}")
@@ -1128,9 +1215,9 @@ def print_scoring(analysis: Analysis, full_path: Path, key_path: Path) -> None:
     print()
     print(
         wrap(
-            f"Showing {key_count:,} key checks worth {key_points:,} points. "
-            f"The complete list of all {len(analysis.checks):,} checks is in "
-            f"{full_path}."
+            f"Showing {key_count:,} graded key checks worth {key_points:,} points "
+            f"(graded total {analysis.graded_points:,}). The complete list of all "
+            f"{len(analysis.checks):,} checks is in {full_path}."
         )
     )
     print(wrap(f"A shorter list is in {key_path}."))
@@ -1139,7 +1226,7 @@ def print_scoring(analysis: Analysis, full_path: Path, key_path: Path) -> None:
 # --------------------------------------------------------------------------
 # Command files + console output
 # --------------------------------------------------------------------------
-def build_all_commands(snapshots, start_idx: int, answer_idx: int):
+def build_all_commands(snapshots, start_idx: int, answer_idx: int, crypto_devices=()):
     start = snapshots[start_idx]
     answer = snapshots[answer_idx]
     per_device = {}
@@ -1150,6 +1237,8 @@ def build_all_commands(snapshots, start_idx: int, answer_idx: int):
             continue
         base = start.get(name)
         commands = build_commands(base.lines if base else [], ans.lines)
+        if name in crypto_devices:
+            commands = inject_crypto_key(commands)
         if commands:
             per_device[name] = (ans.model, commands)
         else:
@@ -1179,9 +1268,16 @@ def build_graded_report(loaded: Loaded) -> str:
     rcount = sum(1 for i in scope.values() if not i["graded"])
     ap("")
     ap(f"  GRADED    : {gpts:,} pts across {gchk:,} checks")
+    ap("    (graded = the author marked the items Full, checkType=2 -")
+    ap("     the official Packet Tracer grade flag)")
     for name in sorted(n for n, i in scope.items() if i["graded"]):
         info = scope[name]
-        ap(f"    - {name}  ({info['points']:,} pts, {info['checks']:,} checks)")
+        extra = (
+            "  (ping tests - Check Results runs them itself)"
+            if "connectivit" in name.lower()
+            else ""
+        )
+        ap(f"    - {name}  ({info['points']:,} pts, {info['checks']:,} checks){extra}")
     ap(f"  REFERENCE : {rpts:,} pts across {rchk:,} checks in {rcount} branch(es)")
     ap("    (kept in the file by the Activity Wizard, but Check Results does")
     ap("     not score them - verified live against a 100% two-device paste)")
@@ -1425,7 +1521,10 @@ def build_minimal_report(loaded: Loaded) -> str:
         gpts = sum(i["points"] for n, i in scope.items() if i["graded"])
         gchk = sum(i["checks"] for n, i in scope.items() if i["graded"])
         gnames = ", ".join(sorted(graded)) if graded else "-"
-        ap(f"  Graded scope: {gpts:,} pts across {gchk:,} checks - {gnames}")
+        ap(
+            f"  Graded scope: {gpts:,} pts across {gchk:,} checks (checkType=2)"
+            f" - {gnames}"
+        )
         ap("  (full breakdown: run menu 6 - GRADED_SCOPE.txt)")
     else:
         graded = set(loaded.per_device)
@@ -1449,6 +1548,8 @@ def build_minimal_report(loaded: Loaded) -> str:
         commands = build_minimal_commands(
             base.lines if base is not None else [], ans_lines, model
         )
+        if name in loaded.crypto_devices:
+            commands = inject_crypto_key(commands)
         body = [
             l.strip()
             for l in commands.splitlines()
@@ -1490,6 +1591,16 @@ def build_minimal_report(loaded: Loaded) -> str:
     ref_differs = [n for n in sorted(loaded.per_device) if n not in graded]
     if ref_differs:
         ap("Not graded (skip unless a live demo needs them): " + ", ".join(ref_differs))
+        ap("")
+    conn = {
+        n: i
+        for n, i in scope.items()
+        if i["graded"] and "connectivit" in n.lower()
+    }
+    if conn:
+        cpts = sum(i["points"] for i in conn.values())
+        ap(f"Graded ping tests: {cpts} pts - Check Results runs these itself;")
+        ap("make sure the pings succeed, do not delete them.")
         ap("")
     ap("Paste each block only into the device named above it.")
     ap("If a graded item stays red after pasting, open menu 6 (Graded scope)")
@@ -1541,16 +1652,31 @@ def build_endpoints_text(endpoints, pdus) -> str:
         for port in info["ports"]:
             gateway = f"   gateway {port['gw']}" if port["gw"] else ""
             lines.append(f"  {port['name']}: {port['ip']} {port['mask']}{gateway}")
+        dns = info.get("dns") or ""
+        if dns:
+            lines.append(f"  DNS server: {dns}")
         lines.append("")
 
-    if pdus:
-        lines.append("CONNECTIVITY TESTS (Simple PDU) THAT AWARD POINTS")
-        lines.append("=" * 48)
-        for index, pdu in enumerate(pdus, 1):
+    graded_pdus = [p for p in pdus if p.get("graded")]
+    other_pdus = [p for p in pdus if not p.get("graded")]
+    if graded_pdus:
+        lines.append("GRADED CONNECTIVITY TESTS (Check Results runs these itself)")
+        lines.append("=" * 58)
+        for index, pdu in enumerate(graded_pdus, 1):
+            condition = pdu.get("condition") or "?"
             lines.append(
                 f"  {index}. {pdu['src']} -> {pdu['dst']} "
-                f"({pdu['dstip']})   {pdu['points']} pts"
+                f"({pdu['dstip']})   {pdu['points']} pts   "
+                f"condition={condition}"
             )
+        lines.append("  (condition 0 = do not test; other values are the")
+        lines.append("   author's pass/fail requirement for Check Results)")
+        lines.append("")
+    if other_pdus:
+        lines.append(
+            f"Other Simple PDUs in the file (not graded): {len(other_pdus)}"
+        )
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -1745,8 +1871,11 @@ def build_report_readme(
         *file_lines,
         "SUMMARY",
         "-------",
-        f"Graded points       : {analysis.total:,}",
-        f"Individual checks   : {len(analysis.checks):,}",
+        f"Graded points (checkType=2) : {analysis.graded_points:,}",
+        f"Reference-only points       : {analysis.ref_points:,}",
+        f"All-branch total            : {analysis.total:,}",
+        f"Individual checks   : {len(analysis.checks):,} "
+        f"({analysis.graded_checks:,} graded)",
     ]
     if snapshot_count:
         lines += [
@@ -1769,13 +1898,15 @@ def build_report_readme(
         "",
         "Each line in scoring_all.txt looks like:",
         "",
-        "    2p [IP       ] Branch1 / Ports / Tunnel1 / Destination  ->  11.11.11.10",
+    "    2p [IP       ] Branch1 / Ports / Tunnel1 / Destination  ->  11.11.11.10  [graded]",
         "",
         "    2p            the check is worth 2 points",
         "    [IP]          grading category (Physical, IP, Switching, Routing,",
         "                  ACL, NAT, Other)",
         "    path          where the check lives",
         "    -> value      the expected value (the answer key)",
+        "    [graded]      Check Results scores this item (checkType=2)",
+        "    [ref]         stored in the file but NOT scored",
         "",
         "HOW THE COMMANDS ARE MADE",
         "-------------------------",
@@ -1913,6 +2044,320 @@ def ask_mode(default: str = "3") -> str:
         print(f"  {C.YELLOW}Please type 1, 2, 3, 4, 5, 6, 7 or Q.{C.RESET}")
 
 
+# --------------------------------------------------------------------------
+# Engine state (device data that lives outside the IOS config)
+# --------------------------------------------------------------------------
+def _canonical_subtree(node, prefix=""):
+    """Flatten an XML subtree into sorted 'path=value' strings."""
+    out = []
+
+    def rec(el, path):
+        text = (el.text or "").strip()
+        if text:
+            out.append(path + "=" + text)
+        kids = list(el)
+        counts = {}
+        for ch in kids:
+            counts[ch.tag] = counts.get(ch.tag, 0) + 1
+        seen = {}
+        for ch in kids:
+            seen[ch.tag] = seen.get(ch.tag, 0) + 1
+            label = ch.tag
+            if counts[ch.tag] > 1:
+                label = f"{ch.tag}[{seen[ch.tag]}]"
+            rec(ch, f"{path}/{label}")
+
+    rec(node, prefix)
+    return sorted(out)
+
+
+ENGINE_WATCHED = (
+    "SECURITY",
+    "DNS_CLIENT",
+    "GATEWAY",
+    "CONFIG_REGISTER",
+    "DHCP_SERVERS",
+)
+
+
+def collect_engine_states(root: ET.Element):
+    """Per snapshot: device name -> sorted engine field strings.
+
+    Everything watched here is graded from the device engine (Services
+    tabs, Desktop panels, device properties) - no IOS config paste can
+    set these values, so the config diff alone can miss them."""
+    states = []
+    for block in root.iter("PACKETTRACER5"):
+        devs = {}
+        for dev in block.iter("DEVICE"):
+            engine = dev.find("ENGINE")
+            if engine is None:
+                continue
+            name = (engine.findtext("NAME") or "").strip()
+            if not name:
+                continue
+            fields = []
+            for tag in ENGINE_WATCHED:
+                node = engine.find(tag)
+                if node is not None:
+                    fields.extend(_canonical_subtree(node, tag))
+            devs[name] = sorted(set(fields))
+        states.append(devs)
+    return states
+
+
+def crypto_key_devices(engine_states, start_idx: int, answer_idx: int):
+    """Devices whose SSH key appears only in the answer (ENABLED 0 -> 1).
+
+    The key is graded from ENGINE/SECURITY, which no config paste sets,
+    so generated blocks add 'crypto key generate rsa' for these."""
+    out = set()
+    if not engine_states or len(engine_states) <= max(start_idx, answer_idx):
+        return out
+    start = engine_states[start_idx]
+    answer = engine_states[answer_idx]
+    for name, fields in answer.items():
+        start_fields = start.get(name, [])
+        ans_enabled = any("SECURITY/ENABLED=1" in f for f in fields)
+        start_enabled = any("SECURITY/ENABLED=1" in f for f in start_fields)
+        if ans_enabled and not start_enabled:
+            out.add(name)
+    return out
+
+
+def inject_crypto_key(commands: str) -> str:
+    """Insert the interactive RSA key generation just before 'end'."""
+    if "crypto key generate rsa" in commands:
+        return commands
+    pair = ["crypto key generate rsa", "1024"]
+    lines = commands.splitlines() if commands else []
+    out = []
+    inserted = False
+    for line in lines:
+        if not inserted and line.strip() == "end":
+            out.extend(pair)
+            inserted = True
+        out.append(line)
+    if not inserted:
+        if not out or out[0].strip() != "enable":
+            out = ["enable", "configure terminal"] + out
+        out.extend(pair + ["end", "write memory"])
+    return "\n".join(out)
+
+
+def detect_alt_engines(root: ET.Element):
+    """Warnings for grading engines this tool cannot read.
+
+    - Variable Manager pools: the activity randomizes values per student.
+    - Non-empty SCRIPT/CODE content: graded via the Scoring Model engine
+      instead of the COMPARISONS tree. (SCRIPT_MODULE entries are PT
+      extension plumbing - ActivitySequencer etc. - and are ignored.)"""
+    warns = []
+    for vm in root.iter("VARIABLE_MANAGER"):
+        for pool in vm:
+            if len(list(pool)):
+                warns.append(
+                    "VARIABLE_MANAGER pool '" + pool.tag + "' is not empty - "
+                    "the activity uses randomized values, so the answer key "
+                    "in this file may not match every student copy."
+                )
+                break
+        else:
+            continue
+        break
+    script_chars = 0
+    for tag in ("SCRIPT", "CODE"):
+        for el in root.iter(tag):
+            script_chars += len((el.text or "").strip())
+    if script_chars:
+        warns.append(
+            "scoring script content found (SCRIPT/CODE) - this activity may "
+            "be graded by the Scoring Model engine; COMPARISONS totals can "
+            "be incomplete."
+        )
+    return warns
+
+
+def startup_drifts(loaded: Loaded):
+    """[(device, [sample lines])] where the answer's startup config differs
+    from its running config. Informational: live runs showed Check
+    Results tolerates these, as long as 'write memory' was used."""
+    if not loaded.snapshots:
+        return []
+    answer = loaded.snapshots[loaded.answer_idx]
+    drifts = []
+    for name in sorted(answer):
+        dev = answer[name]
+        if not dev.lines or not dev.startup:
+            continue
+        run_set = {" ".join(l.split()) for l in dev.lines if l.strip()}
+        star_set = {" ".join(l.split()) for l in dev.startup if l.strip()}
+        only_run = run_set - star_set
+        only_star = star_set - run_set
+        if only_run or only_star:
+            samples = sorted(only_star)[:3] or sorted(only_run)[:3]
+            drifts.append((name, samples))
+    return drifts
+
+
+_ENGINE_CHECK_HINTS = (
+    ("SECURITY", ("crypto key", "modulus")),
+    ("DNS_CLIENT", ("dns server",)),
+    ("GATEWAY", ("default gateway",)),
+    ("CONFIG_REGISTER", ("config-register",)),
+    ("DHCP_SERVERS", ("dhcp",)),
+)
+
+
+def build_gui_checklist(loaded: Loaded) -> str:
+    """GUI/engine rows for exactly the fields the graded (checkType=2)
+    checks depend on - nothing else, to keep the list exam-true."""
+    bar = "=" * 74
+    lines = []
+    ap = lines.append
+    ap(bar)
+    ap("GUI / ENGINE CHECKLIST - settings outside the IOS config")
+    ap(bar)
+    ap("")
+    ap("These rows are engine-level settings that GRADED (checkType=2)")
+    ap("checks depend on. Config pastes cannot set them - fix each one in")
+    ap("the Packet Tracer GUI named in the hint.")
+    ap("")
+    start_states = (
+        loaded.engine_states[loaded.start_idx] if loaded.engine_states else {}
+    )
+    answer_states = (
+        loaded.engine_states[loaded.answer_idx] if loaded.engine_states else {}
+    )
+    answer_snaps = loaded.snapshots[loaded.answer_idx] if loaded.snapshots else {}
+    graded_paths = {}
+    for c in loaded.analysis.checks:
+        if not c.graded:
+            continue
+        graded_paths.setdefault(c.section, set()).add(
+            " / ".join(c.path).lower()
+        )
+    locked_tabs, _engines, _info = collect_locks(loaded.root)
+    rows = 0
+    skipped = 0
+    for name in sorted(answer_states):
+        start_fields = set(start_states.get(name, []))
+        ans_fields = set(answer_states.get(name, []))
+        changed = sorted(ans_fields - start_fields) + sorted(
+            start_fields - ans_fields
+        )
+        if not changed:
+            continue
+        model = answer_snaps[name].model if name in answer_snaps else ""
+        is_desktop = _is_desktop_device(model)
+        dev_graded = graded_paths.get(name, set())
+        dev_rows = []
+        for field in changed:
+            tag = field.split("=", 1)[0].split("/", 1)[0]
+            if tag == "DHCP_SERVERS" and not is_desktop:
+                continue  # router DHCP pools live in the config diff
+            if tag in ("GATEWAY", "DNS_CLIENT") and not is_desktop:
+                continue
+            hints = next(
+                (h for t, h in _ENGINE_CHECK_HINTS if t == tag),
+                ("",),
+            )
+            if not any(h in p for p in dev_graded for h in hints):
+                skipped += 1
+                continue
+            dev_rows.append(field)
+        if not dev_rows:
+            continue
+        rows += len(dev_rows)
+        ap(f"  {name}  ({model or '?'})")
+        security_shown = False
+        for field in dev_rows:
+            tag = field.split("=", 1)[0].split("/", 1)[0]
+            path_part = field.split("=", 1)[0]
+            value = field.split("=", 1)[-1] if "=" in field else field
+            state = (
+                "answer expects" if field in ans_fields else "answer removed"
+            )
+            if tag == "SECURITY":
+                if security_shown:
+                    continue
+                security_shown = True
+                ap(
+                    "    - SECURITY: the answer expects an SSH key the start"
+                    " does not have"
+                )
+                ap(
+                    "        fix in: the paste block already ends with"
+                    " 'crypto key generate rsa' + '1024'"
+                )
+                continue
+            if tag == "DNS_CLIENT":
+                hint = "Desktop > IP Configuration > DNS Server field"
+            elif tag == "GATEWAY":
+                hint = "Desktop > IP Configuration > Default Gateway field"
+            elif tag == "CONFIG_REGISTER":
+                hex_note = ""
+                if value.isdigit():
+                    hex_note = f" (0x{int(value):04x})"
+                hint = f"CLI: config-register {value}{hex_note} (then reload)"
+            elif tag == "DHCP_SERVERS":
+                hint = "Services > DHCP (edit the pool fields)"
+            else:
+                hint = "check the device's Config/Services tabs"
+            ap(f"    - {path_part}: {state} {value}")
+            ap(f"        fix in: {hint}")
+        ap("")
+    if not rows:
+        ap("  (no graded engine-level differences - nothing to do in the GUI)")
+        ap("")
+    if skipped:
+        ap(
+            f"  ({skipped} other engine difference(s) exist, but nothing"
+        )
+        ap("   graded depends on them - skipped to keep this list exam-true.)")
+        ap("")
+    crypto = sorted(loaded.crypto_devices)
+    if crypto:
+        ap("SSH KEY NOTE")
+        ap("------------")
+        for name in crypto:
+            locked = "Device Use CLI Tab" in (locked_tabs.get(name) or set())
+            extra = (
+                " Its CLI tab is locked - reach the CLI via a console"
+                " session (or another router) after pasting."
+                if locked
+                else "",
+            )
+            extra = extra[0]
+            ap(
+                f"  {name}: the answer has an SSH key the start does not."
+            )
+            ap(
+                "  The paste block already ends with 'crypto key generate rsa'"
+                " + '1024' - paste it exactly like that." + extra
+            )
+        ap("")
+    drifts = startup_drifts(loaded)
+    if drifts:
+        ap("STARTUP CONFIG DRIFT (informational - live runs showed Check")
+        ap("Results tolerates these; 'write memory' at the end of each")
+        ap("block is what makes the startup checks pass)")
+        for name, samples in drifts:
+            ap(f"  {name}: answer startup differs from its running config, e.g.")
+            for sample in samples[:2]:
+                ap(f"      {sample}")
+        ap("")
+    warns = detect_alt_engines(loaded.root)
+    if warns:
+        ap("GRADING ENGINE WARNINGS")
+        ap("-----------------------")
+        for warn in warns:
+            ap(wrap(warn, indent=2))
+        ap("")
+    ap("Finish: after any GUI changes, Check Results, then save the .pka once.")
+    ap("")
+    return "\n".join(lines) + "\n"
+
 class Loaded:
     """Everything read from the activity, decoded once and reused."""
 
@@ -1929,13 +2374,22 @@ class Loaded:
         self.endpoints = {}
         self.pdus = []
         self.grading = grading_scope(root)
+        self.engine_states = []
+        self.crypto_devices = set()
 
         if self.has_configs:
             self.start_idx, self.answer_idx = pick_snapshots(
                 self.snapshots, self.analysis.checks
             )
+            self.engine_states = collect_engine_states(root)
+            self.crypto_devices = crypto_key_devices(
+                self.engine_states, self.start_idx, self.answer_idx
+            )
             self.per_device, self.unchanged = build_all_commands(
-                self.snapshots, self.start_idx, self.answer_idx
+                self.snapshots,
+                self.start_idx,
+                self.answer_idx,
+                crypto_devices=self.crypto_devices,
             )
             self.endpoints = collect_endpoint_settings(root)
             self.pdus = collect_pdus(root)
@@ -2181,8 +2635,9 @@ def build_guide_report(loaded: Loaded) -> str:
     add("Every value comes from the activity file itself: the answer config,")
     add("the lock tree, the endpoint settings, the server services.")
     add("")
-    add(f"Graded total: {analysis.total:,} points across "
-        f"{len(analysis.checks):,} checks.")
+    add(f"Graded total: {analysis.graded_points:,} points across "
+        f"{analysis.graded_checks:,} checks (checkType=2 leaves).")
+    add(f"Reference-only (in file, not scored): {analysis.ref_points:,} points.")
     if lock_info["enabled"] is False:
         add("NOTE: pristine copy (locking tree enabled=\"no\") - Packet Tracer")
         add("still enforces the per-device tab locks below.")
@@ -2228,6 +2683,8 @@ def build_guide_report(loaded: Loaded) -> str:
             for p in e["ports"]:
                 add(f"    {p['name']}:  IP {p['ip']}   mask {p['mask']}   "
                     f"gateway {p['gw']}")
+            if e.get("dns"):
+                add(f"    DNS server:  {e['dns']}")
         add("")
         add("Choose Static on each device. Switches and routers are done in")
         add("STEP 4 with the CLI / console blocks.")
@@ -2290,11 +2747,13 @@ def build_guide_report(loaded: Loaded) -> str:
     add("=" * 74)
     add("")
     add("  1. On every CLI device: copy running-config startup-config")
-    add("  2. Place the graded Simple PDUs now (the network must work first):")
-    if pdus:
-        for p in pdus:
+    graded_pdus = [p for p in pdus if p.get("graded")]
+    add("  2. Graded connectivity tests (Check Results runs these itself;")
+    add("     the network must work so they succeed):")
+    if graded_pdus:
+        for p in graded_pdus:
             add(f"       {p['src']} -> {p['dst']} ({p['dstip']})  "
-                f"[{p['points']} pts]")
+                f"[{p['points']} pts, condition={p.get('condition') or '?'}]")
     else:
         add("       (no graded PDUs in this activity)")
     add("  3. Open the activity window and run Check Results for the score.")
@@ -2421,6 +2880,41 @@ def build_locks_report(loaded: Loaded) -> str:
     else:
         lines.append("  No entries - this file has no stored command log.")
     lines.append("")
+    extra_flags = []
+    fwd = (loaded.root.findtext(".//FORWARD_ANS_SIM_MS") or "").strip()
+    if fwd and fwd != "0":
+        extra_flags.append(f"FORWARD_ANS_SIM_MS = {fwd} (non-default)")
+    unlock = (
+        loaded.root.findtext(".//UNLOCK_ASSESSMENT_ITEM_PERCENT") or ""
+    ).strip()
+    if unlock and unlock != "100":
+        extra_flags.append(
+            f"UNLOCK_ASSESSMENT_ITEM_PERCENT = {unlock} (non-default)"
+        )
+    odb = obf = 0
+    for nm in loaded.root.iter("NAME"):
+        if nm.attrib.get("overrideDBGrading") not in (None, "", "false"):
+            odb += 1
+        if nm.attrib.get("obfuscateName") not in (None, "", "false"):
+            obf += 1
+    if odb:
+        extra_flags.append(
+            f"overrideDBGrading on {odb} item(s) (graded from the answer "
+            "network even when locked)"
+        )
+    if obf:
+        extra_flags.append(
+            f"obfuscateName on {obf} item(s) (values hidden in the UI)"
+        )
+    warns = detect_alt_engines(loaded.root)
+    if extra_flags or warns:
+        lines.append("ASSESSMENT FLAGS (informational)")
+        lines.append("--------------------------------")
+        for item in extra_flags:
+            lines.append(f"  {item}")
+        for warn in warns:
+            lines.append(wrap(warn, indent=2))
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -2486,6 +2980,13 @@ def print_file_card(loaded: Loaded) -> None:
             f"  {'Note':<10} {C.YELLOW}no grading tree found "
             f"(this looks like a plain topology){C.RESET}"
         )
+    if XML_SANITIZED:
+        print(
+            f"  {'Note':<10} {C.YELLOW}file contained raw control characters "
+            f"(sanitized for parsing){C.RESET}"
+        )
+    for warn in detect_alt_engines(loaded.root):
+        print(f"  {'Warning':<10} {C.YELLOW}{warn}{C.RESET}")
     if loaded.has_configs:
         line = f"  {'Devices':<10} {len(loaded.per_device)} need work"
         if loaded.unchanged:
@@ -2570,6 +3071,9 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
         guide_path = report_dir / "GUIDE.txt"
         write_file(guide_path, build_guide_report(loaded))
         written.append(Path("GUIDE.txt"))
+        gui_path = report_dir / "GUI_CHECKLIST.txt"
+        write_file(gui_path, build_gui_checklist(loaded))
+        written.append(Path("GUI_CHECKLIST.txt"))
 
     has_scoring = (report_dir / "scoring").is_dir()
     has_commands = (report_dir / "commands").is_dir()
@@ -2600,6 +3104,10 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
     if (report_dir / "MINIMAL.txt").is_file():
         extra_lines.append(
             "MINIMAL.txt                     graded devices only - least-typing paste blocks"
+        )
+    if (report_dir / "GUI_CHECKLIST.txt").is_file():
+        extra_lines.append(
+            "GUI_CHECKLIST.txt               engine-level settings the graded checks need"
         )
     write_file(
         report_dir / "README.txt",

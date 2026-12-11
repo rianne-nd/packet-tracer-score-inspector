@@ -98,6 +98,7 @@ All output goes into one folder next to the activity, so nothing is scattered ar
 ├── locks_and_log.txt               per-device tab locks + the stored command log
 ├── GRADED_SCOPE.txt                what Check Results scores + blocks for those devices only
 ├── MINIMAL.txt                     graded devices only - least-typing paste blocks
+├── GUI_CHECKLIST.txt               engine-level settings the graded checks need
 ├── GUIDE.txt                       step-by-step guide (access, IPs, commands)
 ├── scoring/
 │   ├── scoring_all.txt             every graded check (can be large)
@@ -145,6 +146,31 @@ correct in the start file is never re-typed). Two extras keep it safe:
 If the remaining differences have no safe typeable form, the device is
 listed with a note instead of a wrong block. This is the fastest mode on
 exam day; mode 6 is the audit view, mode 2/3 the full reference.
+
+---
+
+## Graded awareness (v1.6)
+
+Packet Tracer marks every grading item with an official flag (`checkType`:
+0 = Blank/not graded, 1 = Half/container, 2 = Full/graded). The tool now
+gates ALL totals on the `checkType=2` leaves, so "graded points" is what
+Check Results really scores; every other line is labelled `[ref]` in the
+scoring report, and `scoring_key.txt` lists graded items only. Two more
+graded channels are read straight from the device engine, which no config
+paste can set:
+
+- **SSH keys** (`ENGINE/SECURITY`): when the answer has a key the start
+  lacks, the paste blocks end with `crypto key generate rsa` + `1024`,
+  and `GUI_CHECKLIST.txt` explains why.
+- **Connectivity tests**: answer-network PDUs carry a `TEST_CONDITION`
+  (0 = do not test); the graded ones are listed with their points in
+  `ENDPOINTS.txt` and are run by Check Results itself.
+
+Endpoints now read the PT 9 grading sources (Default Gateway from
+`ENGINE>GATEWAY`, plus the DNS client field). Malformed files (raw control
+characters inside banner text) are sanitized with a console warning, and
+activities graded by the Scoring Model engine or randomized through the
+Variable Manager produce a loud warning instead of wrong totals.
 
 ---
 
