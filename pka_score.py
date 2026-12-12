@@ -1038,6 +1038,10 @@ def is_key_check(check: Check) -> bool:
         # noise this filter used to hide.
         if any(s in "/".join(check.path) for s in SKIP_PATH):
             return False
+    if "link to" in "/".join(check.path).lower():
+        # Cabling checks (which port connects to what, which serial side
+        # is DCE) are 1-point items with unusual names - always key-worthy.
+        return True
     return check.points >= 2 or check.name in KEY_NAMES
 
 
