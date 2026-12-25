@@ -61,6 +61,10 @@ Everything is generated locally by deterministic Python. **No AI or LLM is used 
       Same graded devices, but each block carries only the lines that
       truly change the config - skips lines already correct.
 
+   8  Score walk (expected % per step)
+      Annotates the blocks with the Check Results percent each step
+      should add - follow along and anticipate the score.
+
    Q  Quit
 
   Choice [3]:
@@ -98,6 +102,7 @@ All output goes into one folder next to the activity, so nothing is scattered ar
 ├── locks_and_log.txt               per-device tab locks + the stored command log
 ├── GRADED_SCOPE.txt                what Check Results scores + blocks for those devices only
 ├── MINIMAL.txt                     graded devices only - least-typing paste blocks
+├── SCORE_WALK.txt                  expected Check Results % after every step
 ├── GUI_CHECKLIST.txt               engine-level settings the graded checks need
 ├── GUIDE.txt                       step-by-step guide (access, IPs, commands)
 ├── scoring/
@@ -146,6 +151,21 @@ correct in the start file is never re-typed). Two extras keep it safe:
 If the remaining differences have no safe typeable form, the device is
 listed with a note instead of a wrong block. This is the fastest mode on
 exam day; mode 6 is the audit view, mode 2/3 the full reference.
+
+---
+
+## Score walk (v1.7)
+
+Choose **8** (or `--mode scorewalk`) and the tool writes **SCORE_WALK.txt**:
+the paste blocks annotated with the **expected Check Results percent after
+every step**. Each ticked line shows `+Np -> approx X%` - the points that
+step adds and the running total, computed from the file's true graded set
+(checkType=2 leaves). GUI steps (Desktop > IP Configuration) and a cabling
+step appear when the activity grades them; `write memory` shows the jump
+it unlocks from the startup-configuration checks. A footer lists anything
+the walk cannot attribute to a typing step (live protocol state,
+connectivity tests). Use it to confirm you are following the blocks
+correctly without running Check Results after every line.
 
 ---
 
@@ -272,6 +292,7 @@ python pka_score.py activity.pka --mode all --outdir C:\reports
 | `--mode commands` | Only the config commands + endpoints. |
 | `--mode graded` | Only the branches Check Results scores (v1.4). |
 | `--mode minimal` | Graded devices, least-typing blocks (v1.5). |
+| `--mode scorewalk` | Blocks annotated with expected % per step (v1.7). |
 | `--mode all` | Both scoring and commands. |
 | `--outdir DIR` | Put `<activity>_report` somewhere other than next to the file. |
 | `--no-pause` | Skip the final Enter prompt (the menu still appears). |

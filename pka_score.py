@@ -13,7 +13,8 @@ Usage:
     it loads the activity, shows a summary, and asks what you want to see.
 
 Options:
-    --mode {score,commands,all,locks,guide,graded,minimal}  skip the interactive menu
+    --mode {score,commands,all,locks,guide,graded,minimal,scorewalk}
+                                     skip the interactive menu
     --outdir DIR                  where to create <name>_report
     --no-pause                    never wait for Enter (scripting)
     --quiet                       write files without console output
@@ -36,7 +37,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "PKA Score Inspector"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 WIDTH = 78
 
 HERE = Path(__file__).resolve().parent
@@ -1462,6 +1463,14 @@ def build_minimal_commands(start_lines, answer_lines, model) -> str:
                 section_adds.append(sub)
                 add_norms.add(norm(sub))
         if section_rems or section_adds:
+            if (
+                header.startswith("interface ")
+                and not _looks_like_switch(model)
+                and any(s.strip().startswith(("ip address ", "tunnel source ")) for s in subs)
+                and not any(s.strip() == "shutdown" for s in subs)
+                and not any(s.strip() == "no shutdown" for s in section_rems + section_adds)
+            ):
+                section_adds.append(" no shutdown")
             s_adds.append(header)
             s_adds.extend(section_rems)
             s_adds.extend(section_adds)
@@ -2021,6 +2030,16 @@ def ask_mode(default: str = "3") -> str:
         f"{C.RESET}"
     )
     print()
+    print(f"   {C.BOLD}8{C.RESET}  Score walk (expected % per step)")
+    print(
+        f"      {C.DIM}Annotates the blocks with the Check Results percent each"
+        f"{C.RESET}"
+    )
+    print(
+        f"      {C.DIM}step should add - follow along and anticipate the score."
+        f"{C.RESET}"
+    )
+    print()
     print(f"   {C.BOLD}Q{C.RESET}  Quit")
     while True:
         try:
@@ -2043,14 +2062,333 @@ def ask_mode(default: str = "3") -> str:
             return "graded"
         if choice in ("7", "minimal", "min", "mini"):
             return "minimal"
+        if choice in ("8", "scorewalk", "walk", "sw"):
+            return "scorewalk"
         if choice in ("q", "quit", "exit"):
             return "quit"
-        print(f"  {C.YELLOW}Please type 1, 2, 3, 4, 5, 6, 7 or Q.{C.RESET}")
+        print(f"  {C.YELLOW}Please type 1, 2, 3, 4, 5, 6, 7, 8 or Q.{C.RESET}")
 
 
 # --------------------------------------------------------------------------
 # Engine state (device data that lives outside the IOS config)
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# Score walk (v1.7) - expected Check Results percent after every step
+# --------------------------------------------------------------------------
+def _walk_norm(text):
+    return " ".join((text or "").split()).lower()
+
+
+def _walk_is_ip_like(value):
+    return "." in value and bool(re.fullmatch(r"[0-9.]+", value))
+
+
+def _walk_line_has(line, value):
+    if not value:
+        return False
+    if _walk_is_ip_like(value):
+        return value in line.split()
+    return value in line
+
+
+def _walk_iface_of(check):
+    path = [p.lower() for p in check.path]
+    if len(path) >= 3 and path[1] == "ports":
+        return _walk_norm(path[2])
+    return None
+
+
+def _walk_device_kind(model):
+    if _is_desktop_device(model):
+        return "desktop"
+    if _looks_like_switch(model):
+        return "switch"
+    return "router"
+
+
+def _walk_classify(check, kind):
+    """(kind, key) - how the score walk satisfies one graded check."""
+    pl = [p.lower() for p in check.path]
+    path_l = " / ".join(pl)
+    value = _walk_norm(check.value or "")
+    if "startup configuration" in path_l:
+        return ("startup_line", value) if value else ("unsimulated", path_l)
+    if "running configuration" in path_l:
+        return ("running_line", value) if value else ("unsimulated", path_l)
+    if "link to" in path_l:
+        return ("cabling", path_l)
+    if len(pl) >= 3 and pl[1] == "ports":
+        leaf = pl[-1]
+        iface = _walk_norm(pl[2])
+        if leaf in ("ip address", "subnet mask", "default gateway"):
+            if kind == "router" and value and leaf != "default gateway":
+                return ("port_field", (value, iface))
+            return ("gui", (path_l, value))
+        if leaf == "port status":
+            if kind == "router":
+                if value == "1":
+                    return ("port_up", iface)
+                return ("port_down", iface)
+            return ("cabling", path_l)
+    if len(pl) >= 2 and pl[1] in ("console line", "vty lines", "line", "aux line"):
+        ctx = "con" if "console" in pl[1] else ("aux" if "aux" in pl[1] else "vty")
+        if pl[-1] == "password":
+            return ("line_password", ctx)
+        if pl[-1] == "login":
+            return ("line_login", ctx)
+    if pl[-1] in ("default gateway ipv6", "dns server ipv6"):
+        if value in ("", "0.0.0.0", "::"):
+            return ("v6_unset", path_l)
+        return ("gui", (path_l, value))
+    if pl[-1] == "default gateway":
+        return ("gui", (path_l, value))
+    if "crypto key" in path_l or "modulus bits" in path_l:
+        return ("crypto_key", path_l)
+    if "service password encryption" in path_l:
+        return ("spe", path_l) if value == "1" else ("unsimulated", path_l)
+    if pl[-1] == "power" and value == "1":
+        return ("power_on", path_l)
+    if value and value not in ("0", "1"):
+        return ("cmd_value", value)
+    return ("unsimulated", path_l)
+
+
+def build_score_walk(loaded: Loaded) -> str:
+    """Expected Check Results percent after every paste/typing step."""
+    checks = [c for c in loaded.analysis.checks if c.graded]
+    total = sum(c.points for c in checks)
+    ans_snaps = loaded.snapshots[loaded.answer_idx] if loaded.snapshots else {}
+    start_snaps = loaded.snapshots[loaded.start_idx] if loaded.snapshots else {}
+    blocks_list = list(loaded.root.iter("PACKETTRACER5"))
+    start_cables = 0
+    if blocks_list and loaded.snapshots and loaded.start_idx < len(blocks_list):
+        start_cables = len(list(blocks_list[loaded.start_idx].iter("CABLE")))
+    needs_cabling = start_cables == 0
+
+    kinds = {}
+    for c in checks:
+        model = ans_snaps[c.section].model if c.section in ans_snaps else ""
+        kinds[id(c)] = _walk_classify(c, _walk_device_kind(model))
+
+    sat = set()
+    earned = [0]
+
+    def pct():
+        if total <= 0:
+            return 0
+        return min(100, int(round(earned[0] * 100.0 / total)))
+
+    def satisfy(c):
+        if id(c) in sat:
+            return 0
+        sat.add(id(c))
+        earned[0] += c.points
+        return c.points
+
+    start_text = {}
+    for name, dev in start_snaps.items():
+        start_text[name] = (
+            set(_walk_norm(l) for l in dev.lines if l.strip()),
+            set(_walk_norm(l) for l in (dev.startup or []) if l.strip()),
+        )
+    for c in checks:
+        kind, key = kinds[id(c)]
+        sb = start_text.get(c.section)
+        if sb is None:
+            continue
+        if kind == "running_line" and key in sb[0]:
+            satisfy(c)
+        elif kind == "startup_line" and key in sb[1]:
+            satisfy(c)
+        elif kind == "port_down":
+            satisfy(c)
+        elif kind == "spe" and "service password-encryption" in sb[0]:
+            satisfy(c)
+        elif kind == "line_login" and "login" in sb[0]:
+            satisfy(c)
+        elif kind == "power_on":
+            satisfy(c)
+        elif kind == "v6_unset":
+            satisfy(c)
+
+    graded_sections = {c.section for c in checks}
+    gui_checks = {}
+    cab_checks = []
+    for c in checks:
+        kind, key = kinds[id(c)]
+        if kind == "gui":
+            gui_checks.setdefault(c.section, []).append(c)
+        elif kind == "cabling":
+            cab_checks.append(c)
+
+    dev_blocks = []
+    for name in sorted(ans_snaps):
+        if name not in graded_sections:
+            continue
+        ansdev = ans_snaps[name]
+        if not ansdev.lines:
+            continue
+        base = start_snaps.get(name)
+        commands = build_minimal_commands(
+            base.lines if base is not None else [], ansdev.lines, ansdev.model
+        )
+        if name in loaded.crypto_devices:
+            commands = inject_crypto_key(commands)
+        if commands.strip():
+            dev_blocks.append((name, ansdev.model, commands))
+
+    L = []
+    ap = L.append
+    bar = "=" * 74
+    ap(bar)
+    ap(" SCORE WALK - " + loaded.pka.name)
+    ap(bar)
+    ap("")
+    ap(f" Graded: {total:,} pts across {len(checks):,} items (checkType=2 leaves).")
+    ap(f" Base score when the file opens: {earned[0]:,} pts (approx {pct()}%).")
+    ap(" Each step below shows the points it adds and the approx percent")
+    ap(" Check Results would display at that exact moment. Commands come")
+    ap(" from the minimal blocks (menu 7) - type them in this order.")
+    cabling_done = False
+    if cab_checks:
+        pts = sum(satisfy(c) for c in cab_checks)
+        ap("")
+        ap("[CABLING] build every cable exactly as required first (router,")
+        ap(" switch and PC links - this unlocks the port and link checks):")
+        ap(f"    +{pts:,} pts  ->  approx {pct()}%")
+        cabling_done = True
+    for name in sorted(gui_checks):
+        cs = gui_checks[name]
+        pts = sum(satisfy(c) for c in cs)
+        ep = loaded.endpoints.get(name)
+        detail = ""
+        if ep and ep.get("ports"):
+            p0 = ep["ports"][0]
+            detail = "IP " + p0["ip"] + ", mask " + p0["mask"]
+            if p0.get("gw"):
+                detail += ", gateway " + p0["gw"]
+            if ep.get("dns"):
+                detail += ", DNS " + ep["dns"]
+        ap("")
+        ap("[GUI] " + name + " - Desktop > IP Configuration" +
+           (" (" + detail + ")" if detail else "") + ":")
+        ap(f"    +{pts:,} pts  ->  approx {pct()}%")
+    for name, model, commands in dev_blocks:
+        ap("")
+        ap("=== " + name + "  (" + model + ") - console/CLI ===")
+        state = {"iface": None, "line_ctx": None}
+        typed = set()
+        dev_checks = [c for c in checks if c.section == name]
+        violated = []
+        for raw in commands.splitlines():
+            low = _walk_norm(raw)
+            new_pts = 0
+            if low and low not in ("enable", "configure terminal", "end", "exit"):
+                typed.add(low)
+            if low.startswith("interface ") and len(low.split(None, 1)) > 1:
+                state["iface"] = low.split(None, 1)[1]
+            if low.startswith("line ") and len(low.split(None, 1)) > 1:
+                first = low.split(None, 1)[1]
+                state["line_ctx"] = (
+                    "con" if first.startswith("con") else ("aux" if first.startswith("aux") else "vty")
+                )
+            if low == "exit":
+                state["line_ctx"] = None
+            if low in ("write memory", "copy running-config startup-config"):
+                for c in dev_checks:
+                    if id(c) in sat:
+                        continue
+                    kind, key = kinds[id(c)]
+                    if kind == "startup_line" and key in typed:
+                        new_pts += satisfy(c)
+            if low.startswith("crypto key generate"):
+                for c in dev_checks:
+                    if id(c) in sat:
+                        continue
+                    kind, key = kinds[id(c)]
+                    if kind == "crypto_key":
+                        new_pts += satisfy(c)
+            if low.startswith("no shutdown") and state["iface"] is not None:
+                for c in dev_checks:
+                    if id(c) in sat:
+                        continue
+                    kind, key = kinds[id(c)]
+                    if kind == "port_up" and key == state["iface"]:
+                        if cabling_done or not needs_cabling:
+                            new_pts += satisfy(c)
+                    elif kind == "port_down" and key == state["iface"]:
+                        violated.append(state["iface"])
+            if low.startswith("ip address ") and state["iface"] is not None:
+                toks = set(low.split())
+                for c in dev_checks:
+                    if id(c) in sat:
+                        continue
+                    kind, key = kinds[id(c)]
+                    if kind == "port_field":
+                        val, ifc = key
+                        if ifc == state["iface"] and val in toks:
+                            new_pts += satisfy(c)
+            if low == "service password-encryption":
+                for c in dev_checks:
+                    if id(c) in sat:
+                        continue
+                    kind, key = kinds[id(c)]
+                    if kind == "spe":
+                        new_pts += satisfy(c)
+            if low.startswith("password ") and state.get("line_ctx"):
+                for c in dev_checks:
+                    if id(c) in sat:
+                        continue
+                    kind, key = kinds[id(c)]
+                    if kind == "line_password" and key == state["line_ctx"]:
+                        new_pts += satisfy(c)
+            if low == "login" and state.get("line_ctx"):
+                for c in dev_checks:
+                    if id(c) in sat:
+                        continue
+                    kind, key = kinds[id(c)]
+                    if kind == "line_login" and key == state["line_ctx"]:
+                        new_pts += satisfy(c)
+            for c in dev_checks:
+                if id(c) in sat:
+                    continue
+                kind, key = kinds[id(c)]
+                if kind == "running_line" and key == low:
+                    new_pts += satisfy(c)
+                elif kind == "cmd_value" and _walk_line_has(low, key):
+                    new_pts += satisfy(c)
+            if new_pts:
+                ap(raw.rstrip() + "  +" + str(new_pts) + "p -> approx " + str(pct()) + "%")
+            else:
+                ap(raw.rstrip())
+        for ifc in violated:
+            ap("! WARNING: " + ifc + " must stay shutdown on " + name +
+               " - do not type no shutdown there.")
+    left = [
+        (c, kinds[id(c)][1])
+        for c in checks
+        if kinds[id(c)][0] == "unsimulated" and id(c) not in sat
+    ]
+    missed = [
+        c for c in checks if id(c) not in sat and kinds[id(c)][0] != "unsimulated"
+    ]
+    if missed:
+        ap("")
+        ap("NOT covered by this walk (unexpected - report to the maintainer):")
+        for c in missed[:12]:
+            ap("    " + " / ".join(c.path) + " (" + str(c.points) + " pts)")
+    if left:
+        ap("")
+        ap("Graded items this walk cannot attribute to a typing step (" +
+           str(sum(c.points for c, _ in left)) + " pts) - they depend on")
+        ap("live state or GUI work this simulator does not model:")
+        for c, _key in left[:12]:
+            ap("    " + " / ".join(c.path) + " (" + str(c.points) + " pts)")
+    ap("")
+    ap(f"Walk complete: {earned[0]:,} of {total:,} pts -> approx {pct()}%")
+    ap("")
+    return "\n".join(L) + "\n"
+
 def _canonical_subtree(node, prefix=""):
     """Flatten an XML subtree into sorted 'path=value' strings."""
     out = []
@@ -3023,7 +3361,7 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
     report_dir = outdir / f"{pka.stem}_report"
     written = []
 
-    if mode in ("commands", "all", "graded", "minimal") and not loaded.has_configs:
+    if mode in ("commands", "all", "graded", "minimal", "scorewalk") and not loaded.has_configs:
         raise ToolError(
             "This file has no running-config text, so there is nothing to "
             "build commands from. It may be a plain topology rather than a "
@@ -3071,6 +3409,11 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
         write_file(minimal_path, build_minimal_report(loaded))
         written.append(Path("MINIMAL.txt"))
 
+    if mode == "scorewalk":
+        walk_path = report_dir / "SCORE_WALK.txt"
+        write_file(walk_path, build_score_walk(loaded))
+        written.append(Path("SCORE_WALK.txt"))
+
     if mode in ("guide", "all"):
         guide_path = report_dir / "GUIDE.txt"
         write_file(guide_path, build_guide_report(loaded))
@@ -3085,11 +3428,14 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
     has_guide = (report_dir / "GUIDE.txt").is_file()
     has_graded = (report_dir / "GRADED_SCOPE.txt").is_file()
     has_minimal = (report_dir / "MINIMAL.txt").is_file()
+    has_scorewalk = (report_dir / "SCORE_WALK.txt").is_file()
     effective_mode = (
         "all"
         if has_scoring and has_commands
         else "minimal"
         if has_minimal and not has_scoring and not has_commands
+        else "scorewalk"
+        if has_scorewalk and not has_scoring and not has_commands
         else "guide"
         if has_guide and not has_scoring and not has_commands
         else "locks"
@@ -3108,6 +3454,10 @@ def run(loaded: Loaded, mode: str, outdir: Path, quiet: bool) -> None:
     if (report_dir / "MINIMAL.txt").is_file():
         extra_lines.append(
             "MINIMAL.txt                     graded devices only - least-typing paste blocks"
+        )
+    if (report_dir / "SCORE_WALK.txt").is_file():
+        extra_lines.append(
+            "SCORE_WALK.txt                  expected Check Results % after every step"
         )
     if (report_dir / "GUI_CHECKLIST.txt").is_file():
         extra_lines.append(
@@ -3167,7 +3517,7 @@ def main(argv=None) -> int:
     parser.add_argument("pka", nargs="?", help="path to a .pka or .pkt file")
     parser.add_argument(
         "--mode",
-        choices=("score", "commands", "all", "locks", "guide", "graded", "minimal"),
+        choices=("score", "commands", "all", "locks", "guide", "graded", "minimal", "scorewalk"),
         help="skip the interactive menu",
     )
     parser.add_argument(
